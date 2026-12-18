@@ -44,30 +44,11 @@ export interface NoteReadView {
   markdown: string;
 }
 
-export interface NoteDocSnapshot {
-  schemaVersion: number;
-  id: string;
-  title: string;
-  color: string;
-  rev: number;
-  archived: boolean;
-  createdAt: string;
-  updatedAt: string;
-  blocks: Block[];
-}
-
 export interface MetaDoc {
   schemaVersion: number;
   activeNoteId: string;
   noteOrder: string[];
   maxOpenNotes: number;
-}
-
-export interface HistoryEntry {
-  rev: number;
-  updatedAt: string;
-  blockCount: number;
-  preview: string;
 }
 
 export interface MergeConflict {

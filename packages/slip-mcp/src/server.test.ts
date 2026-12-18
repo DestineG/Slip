@@ -26,8 +26,8 @@ function parseToolResult(res: Awaited<ReturnType<Client['callTool']>>) {
   return JSON.parse(content[0]?.text ?? '{}');
 }
 
-describe('@slip/mcp stdio/in-memory contract', () => {
-  it('supports list, read, append, patch, diff, history, and restore end-to-end', async () => {
+describe('@slip/mcp 8-tool contract', () => {
+  it('exposes exactly 8 domain-agnostic tools (no delete/history) and guards CAS/snapshot expiry/last-note', async () => {
     const dataDir = makeTempDir();
     const server = createSlipMcpServer({ dataDir });
     const client = new Client({ name: 'slip-test-client', version: '0.1.0' });
@@ -36,21 +36,17 @@ describe('@slip/mcp stdio/in-memory contract', () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
     const { tools } = await client.listTools();
-    const names = tools.map((t) => t.name);
-    expect(names).toEqual(
-      expect.arrayContaining([
-        'notes_list',
-        'note_read',
-        'note_diff',
-        'note_create',
-        'note_patch',
-        'note_append',
-        'note_replace',
-        'note_archive',
-        'note_history',
-        'note_restore',
-      ]),
-    );
+    const names = tools.map((t) => t.name).sort();
+    expect(names).toEqual([
+      'note_append',
+      'note_archive',
+      'note_create',
+      'note_diff',
+      'note_patch',
+      'note_read',
+      'note_replace',
+      'notes_list',
+    ]);
 
     const listed = parseToolResult(await client.callTool({ name: 'notes_list', arguments: {} }));
     expect(listed.map((n: { id: string }) => n.id)).toEqual(['today', 'scratch', 'temp']);
@@ -95,17 +91,15 @@ describe('@slip/mcp stdio/in-memory contract', () => {
     expect(diff.checkedChanged).toHaveLength(1);
     expect(diff.checkedChanged[0].after).toBe(true);
 
-    // History + Restore moves rev forward monotonically
-    const restored = parseToolResult(
-      await client.callTool({
-        name: 'note_restore',
-        arguments: { noteId: 'today', targetRev: 2, expectedRev: 3 },
-      }),
-    );
-    expect(restored.rev).toBe(4);
-    expect(restored.blocks[0].checked).toBe(false);
+    // Expired snapshot returns SNAPSHOT_EXPIRED (distinct from NOT_FOUND)
+    const expRes = await client.callTool({
+      name: 'note_diff',
+      arguments: { noteId: 'today', sinceRev: 99 },
+    });
+    expect(expRes.isError).toBe(true);
+    expect(parseToolResult(expRes).error.code).toBe('SNAPSHOT_EXPIRED');
 
-    // Verify CAS conflict returns isError = true with CONFLICT code
+    // CAS conflict returns CONFLICT
     const conflictRes = await client.callTool({
       name: 'note_patch',
       arguments: {
@@ -116,6 +110,16 @@ describe('@slip/mcp stdio/in-memory contract', () => {
     });
     expect(conflictRes.isError).toBe(true);
     expect(parseToolResult(conflictRes).error.code).toBe('CONFLICT');
+
+    // Archiving down to 1 open note works; archiving the last open note fails with LIMIT_EXCEEDED
+    await client.callTool({ name: 'note_archive', arguments: { noteId: 'scratch', archived: true } });
+    await client.callTool({ name: 'note_archive', arguments: { noteId: 'temp', archived: true } });
+    const lastArch = await client.callTool({
+      name: 'note_archive',
+      arguments: { noteId: 'today', archived: true },
+    });
+    expect(lastArch.isError).toBe(true);
+    expect(parseToolResult(lastArch).error.code).toBe('LIMIT_EXCEEDED');
 
     await client.close();
   });

@@ -1,8 +1,8 @@
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use slip_core::{
-    three_way_merge, Block, BlockInput, HistoryEntry, MergeResult, MetaDoc, NoteDoc, NoteReadView,
-    NoteSummary, SlipError, SlipStore,
+    three_way_merge, Block, BlockInput, MergeResult, MetaDoc, NoteReadView, NoteSummary, SlipError,
+    SlipStore,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -100,6 +100,23 @@ fn set_active_note(state: State<'_, AppState>, note_id: String) -> Result<MetaDo
 }
 
 #[tauri::command]
+fn reorder_notes(state: State<'_, AppState>, note_order: Vec<String>) -> Result<MetaDoc, String> {
+    state.store.reorder_notes(note_order).map_err(map_err)
+}
+
+#[tauri::command]
+fn delete_note(
+    state: State<'_, AppState>,
+    note_id: String,
+    expected_rev: u64,
+) -> Result<MetaDoc, String> {
+    state
+        .store
+        .delete_note(&note_id, expected_rev)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn list_notes(state: State<'_, AppState>, include_archived: bool) -> Result<Vec<NoteSummary>, String> {
     state.store.list_notes(include_archived).map_err(map_err)
 }
@@ -146,36 +163,6 @@ fn archive_note(
     state
         .store
         .archive_note(&note_id, expected_rev, None, archived, None)
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn list_history(state: State<'_, AppState>, note_id: String) -> Result<Vec<HistoryEntry>, String> {
-    state.store.list_history(&note_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn read_history_snapshot(
-    state: State<'_, AppState>,
-    note_id: String,
-    rev: u64,
-) -> Result<NoteDoc, String> {
-    state
-        .store
-        .read_history_snapshot(&note_id, rev)
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn restore_history(
-    state: State<'_, AppState>,
-    note_id: String,
-    target_rev: u64,
-    expected_rev: Option<u64>,
-) -> Result<NoteReadView, String> {
-    state
-        .store
-        .restore_history(&note_id, target_rev, expected_rev, None)
         .map_err(map_err)
 }
 
@@ -366,9 +353,14 @@ pub fn run() {
                         let _ = app.emit("slip:tray-toggle-pin", ());
                     }
                     "quit" => {
+                        let _ = app.emit("slip:flush-before-quit", ());
+                        let app_clone = app.clone();
                         let state = app.state::<AppState>();
                         state.quitting.store(true, Ordering::SeqCst);
-                        app.exit(0);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(160));
+                            app_clone.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -437,14 +429,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_meta,
             set_active_note,
+            reorder_notes,
+            delete_note,
             list_notes,
             read_note,
             create_note,
             save_blocks,
             archive_note,
-            list_history,
-            read_history_snapshot,
-            restore_history,
             merge_blocks,
             get_prefs,
             save_prefs,

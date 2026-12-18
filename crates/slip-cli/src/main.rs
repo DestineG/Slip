@@ -62,15 +62,6 @@ struct ArchiveInput {
     request_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RestoreInput {
-    note_id: String,
-    target_rev: u64,
-    expected_rev: Option<u64>,
-    request_id: Option<String>,
-}
-
 #[derive(Serialize)]
 struct ErrorOut<'a> {
     error: ErrorBody<'a>,
@@ -128,9 +119,7 @@ fn run() -> Result<serde_json::Value, SlipError> {
                 "patch [--input-file <path> | stdin]",
                 "append [--input-file <path> | stdin]",
                 "replace [--input-file <path> | stdin]",
-                "archive [--input-file <path> | stdin]",
-                "history <note_id>",
-                "restore [--input-file <path> | stdin]"
+                "archive [--input-file <path> | stdin]"
             ]
         }));
     }
@@ -213,21 +202,6 @@ fn run() -> Result<serde_json::Value, SlipError> {
                 input.expected_rev,
                 input.expected_token.as_deref(),
                 input.archived,
-                input.request_id,
-            )?)?)
-        }
-        "history" => {
-            let note_id = args
-                .get(1)
-                .ok_or_else(|| SlipError::InvalidDocument("history requires <note_id>".into()))?;
-            Ok(serde_json::to_value(store.list_history(note_id)?)?)
-        }
-        "restore" => {
-            let input: RestoreInput = serde_json::from_str(&read_input_json(&args)?)?;
-            Ok(serde_json::to_value(store.restore_history(
-                &input.note_id,
-                input.target_rev,
-                input.expected_rev,
                 input.request_id,
             )?)?)
         }

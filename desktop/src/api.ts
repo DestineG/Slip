@@ -4,10 +4,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   Block,
   BlockInput,
-  HistoryEntry,
   MergeResult,
   MetaDoc,
-  NoteDocSnapshot,
   NoteReadView,
   NoteSummary,
   Prefs,
@@ -23,6 +21,12 @@ export const slipApi = {
   },
   setActiveNote(noteId: string): Promise<MetaDoc> {
     return invoke<MetaDoc>('set_active_note', { noteId });
+  },
+  reorderNotes(noteOrder: string[]): Promise<MetaDoc> {
+    return invoke<MetaDoc>('reorder_notes', { noteOrder });
+  },
+  deleteNote(noteId: string, expectedRev: number): Promise<MetaDoc> {
+    return invoke<MetaDoc>('delete_note', { noteId, expectedRev });
   },
   listNotes(includeArchived = false): Promise<NoteSummary[]> {
     return invoke<NoteSummary[]>('list_notes', { includeArchived });
@@ -55,23 +59,6 @@ export const slipApi = {
       archived,
     });
   },
-  listHistory(noteId: string): Promise<HistoryEntry[]> {
-    return invoke<HistoryEntry[]>('list_history', { noteId });
-  },
-  readHistorySnapshot(noteId: string, rev: number): Promise<NoteDocSnapshot> {
-    return invoke<NoteDocSnapshot>('read_history_snapshot', { noteId, rev });
-  },
-  restoreHistory(
-    noteId: string,
-    targetRev: number,
-    expectedRev?: number,
-  ): Promise<NoteReadView> {
-    return invoke<NoteReadView>('restore_history', {
-      noteId,
-      targetRev,
-      expectedRev: expectedRev ?? null,
-    });
-  },
   mergeBlocks(base: Block[], local: Block[], remote: Block[]): Promise<MergeResult> {
     return invoke<MergeResult>('merge_blocks', { base, local, remote });
   },
@@ -96,5 +83,8 @@ export const slipApi = {
   },
   onTrayTogglePin(handler: () => void): Promise<UnlistenFn> {
     return listen('slip:tray-toggle-pin', () => handler());
+  },
+  onFlushBeforeQuit(handler: () => void): Promise<UnlistenFn> {
+    return listen('slip:flush-before-quit', () => handler());
   },
 };

@@ -12,12 +12,16 @@ use uuid::Uuid;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_OPEN_NOTES: usize = 7;
 pub const RECEIPT_RETENTION_DAYS: i64 = 30;
-pub const MAX_HISTORY_PER_NOTE: usize = 60;
+pub const MAX_SNAPSHOTS_PER_NOTE: usize = 120;
+pub const MIN_SNAPSHOTS_KEPT: usize = 20;
+pub const SNAPSHOT_RETENTION_HOURS: i64 = 48;
 
 #[derive(Debug, Error)]
 pub enum SlipError {
     #[error("NOT_FOUND: {0}")]
     NotFound(String),
+    #[error("SNAPSHOT_EXPIRED: {0}")]
+    SnapshotExpired(String),
     #[error("CONFLICT: expected rev {expected_rev}, current rev {current_rev}")]
     Conflict {
         expected_rev: u64,
@@ -40,6 +44,7 @@ impl SlipError {
     pub fn code(&self) -> &'static str {
         match self {
             SlipError::NotFound(_) => "NOT_FOUND",
+            SlipError::SnapshotExpired(_) => "SNAPSHOT_EXPIRED",
             SlipError::Conflict { .. } => "CONFLICT",
             SlipError::IdempotencyMismatch(_) => "IDEMPOTENCY_MISMATCH",
             SlipError::InvalidDocument(_) => "INVALID_DOCUMENT",
@@ -209,6 +214,10 @@ pub struct NoteDiff {
 pub struct BlockUpdateDiff {
     pub block_id: String,
     pub parent_id: Option<String>,
+    pub before_parent_id: Option<String>,
+    pub after_parent_id: Option<String>,
+    pub before_type: BlockType,
+    pub after_type: BlockType,
     pub before_text: String,
     pub after_text: String,
     pub before_indent: u8,
@@ -524,7 +533,11 @@ pub fn three_way_merge(base: &[Block], local: &[Block], remote: &[Block]) -> Mer
 }
 
 pub fn diff_notes(before: &NoteDoc, after: &NoteDoc) -> NoteDiff {
-    let before_map: HashMap<&str, &Block> = before.blocks.iter().map(|b| (b.id.as_str(), b)).collect();
+    let before_with_parents = attach_parents(&before.blocks);
+    let before_map: HashMap<&str, &BlockWithParent> = before_with_parents
+        .iter()
+        .map(|bp| (bp.block.id.as_str(), bp))
+        .collect();
     let after_with_parents = attach_parents(&after.blocks);
     let after_ids: HashSet<&str> = after.blocks.iter().map(|b| b.id.as_str()).collect();
 
@@ -535,11 +548,20 @@ pub fn diff_notes(before: &NoteDoc, after: &NoteDoc) -> NoteDiff {
     for ap in &after_with_parents {
         match before_map.get(ap.block.id.as_str()) {
             None => added.push(ap.clone()),
-            Some(prev) => {
-                if prev.text != ap.block.text || prev.indent != ap.block.indent {
+            Some(prev_bp) => {
+                let prev = &prev_bp.block;
+                if prev.text != ap.block.text
+                    || prev.indent != ap.block.indent
+                    || prev.block_type != ap.block.block_type
+                    || prev_bp.parent_id != ap.parent_id
+                {
                     updated.push(BlockUpdateDiff {
                         block_id: ap.block.id.clone(),
                         parent_id: ap.parent_id.clone(),
+                        before_parent_id: prev_bp.parent_id.clone(),
+                        after_parent_id: ap.parent_id.clone(),
+                        before_type: prev.block_type,
+                        after_type: ap.block.block_type,
                         before_text: prev.text.clone(),
                         after_text: ap.block.text.clone(),
                         before_indent: prev.indent,
@@ -685,7 +707,11 @@ impl SlipStore {
         self.root.join("notes")
     }
 
-    fn history_dir(&self, note_id: &str) -> PathBuf {
+    fn snapshots_dir(&self, note_id: &str) -> PathBuf {
+        self.root.join(".snapshots").join(note_id)
+    }
+
+    fn legacy_history_dir(&self, note_id: &str) -> PathBuf {
         self.root.join("history").join(note_id)
     }
 
@@ -715,7 +741,7 @@ impl SlipStore {
     fn ensure_initialized(&self) -> Result<(), SlipError> {
         let _guard = self.lock()?;
         fs::create_dir_all(self.notes_dir())?;
-        fs::create_dir_all(self.root.join("history"))?;
+        fs::create_dir_all(self.root.join(".snapshots"))?;
         fs::create_dir_all(self.archive_dir())?;
 
         if !self.meta_path().exists() {
@@ -777,27 +803,54 @@ impl SlipStore {
 
     fn write_note_with_history(&self, doc: &NoteDoc) -> Result<(), SlipError> {
         atomic_write_json(&self.note_path(&doc.id), doc)?;
-        let hdir = self.history_dir(&doc.id);
-        fs::create_dir_all(&hdir)?;
-        let hpath = hdir.join(format!("rev-{:06}.json", doc.rev));
-        atomic_write_json(&hpath, doc)?;
-        self.prune_history(&hdir)?;
+        let sdir = self.snapshots_dir(&doc.id);
+        fs::create_dir_all(&sdir)?;
+        let spath = sdir.join(format!("rev-{:06}.json", doc.rev));
+        atomic_write_json(&spath, doc)?;
+        self.prune_snapshots(&sdir)?;
         Ok(())
     }
 
-    fn prune_history(&self, hdir: &Path) -> Result<(), SlipError> {
-        let mut files: Vec<PathBuf> = fs::read_dir(hdir)?
+    fn prune_snapshots(&self, sdir: &Path) -> Result<(), SlipError> {
+        let mut files: Vec<PathBuf> = fs::read_dir(sdir)?
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
             .collect();
         files.sort();
-        if files.len() > MAX_HISTORY_PER_NOTE {
-            let remove_count = files.len() - MAX_HISTORY_PER_NOTE;
-            for old in files.into_iter().take(remove_count) {
+        // Enforce hard cap of MAX_SNAPSHOTS_PER_NOTE (120)
+        if files.len() > MAX_SNAPSHOTS_PER_NOTE {
+            let drop_n = files.len() - MAX_SNAPSHOTS_PER_NOTE;
+            for old in files.drain(0..drop_n) {
                 let _ = fs::remove_file(old);
             }
         }
+        // Beyond MIN_SNAPSHOTS_KEPT (20), prune snapshots older than SNAPSHOT_RETENTION_HOURS (48h)
+        if files.len() > MIN_SNAPSHOTS_KEPT {
+            let cutoff = std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(
+                    (SNAPSHOT_RETENTION_HOURS as u64) * 3600,
+                ))
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let candidates = files.len() - MIN_SNAPSHOTS_KEPT;
+            for p in files.into_iter().take(candidates) {
+                if let Ok(meta) = fs::metadata(&p) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified < cutoff {
+                            let _ = fs::remove_file(p);
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn count_open_notes_unlocked(&self, meta: &MetaDoc) -> usize {
+        meta.note_order
+            .iter()
+            .filter_map(|id| self.load_note_unlocked(id).ok())
+            .filter(|d| !d.archived)
+            .count()
     }
 
     fn check_cas(doc: &NoteDoc, expected_rev: Option<u64>, expected_token: Option<&str>) -> Result<(), SlipError> {
@@ -866,6 +919,67 @@ impl SlipStore {
         let _ = self.load_note_unlocked(note_id)?;
         let mut meta = self.load_meta_unlocked()?;
         meta.active_note_id = note_id.to_string();
+        atomic_write_json(&self.meta_path(), &meta)?;
+        Ok(meta)
+    }
+
+    pub fn reorder_notes(&self, note_order: Vec<String>) -> Result<MetaDoc, SlipError> {
+        let _guard = self.lock()?;
+        let mut meta = self.load_meta_unlocked()?;
+        let mut next_order = Vec::new();
+        let mut seen = HashSet::new();
+        for id in note_order {
+            if seen.contains(&id) {
+                continue;
+            }
+            if self.note_path(&id).exists() {
+                seen.insert(id.clone());
+                next_order.push(id);
+            }
+        }
+        for id in &meta.note_order {
+            if !seen.contains(id) && self.note_path(id).exists() {
+                seen.insert(id.clone());
+                next_order.push(id.clone());
+            }
+        }
+        meta.note_order = next_order;
+        atomic_write_json(&self.meta_path(), &meta)?;
+        Ok(meta)
+    }
+
+    /// Permanently delete a note (strictly for GUI; never exposed on CLI/MCP).
+    /// Enforces CAS on expected_rev and guarantees at least 1 open note remains
+    /// when deleting an active (non-archived) note. Archived notes are freely deletable.
+    pub fn delete_note(&self, note_id: &str, expected_rev: u64) -> Result<MetaDoc, SlipError> {
+        let _guard = self.lock()?;
+        let doc = self.load_note_unlocked(note_id)?;
+        Self::check_cas(&doc, Some(expected_rev), None)?;
+
+        let mut meta = self.load_meta_unlocked()?;
+        if !doc.archived {
+            let open_count = self.count_open_notes_unlocked(&meta);
+            if open_count <= 1 {
+                return Err(SlipError::LimitExceeded(
+                    "At least 1 open note must remain".into(),
+                ));
+            }
+        }
+
+        let _ = fs::remove_file(self.note_path(note_id));
+        let _ = fs::remove_dir_all(self.snapshots_dir(note_id));
+        let _ = fs::remove_dir_all(self.legacy_history_dir(note_id));
+
+        meta.note_order.retain(|id| id != note_id);
+        if meta.active_note_id == note_id {
+            if let Some(next_id) = meta
+                .note_order
+                .iter()
+                .find(|id| self.load_note_unlocked(id).map(|d| !d.archived).unwrap_or(false))
+            {
+                meta.active_note_id = next_id.clone();
+            }
+        }
         atomic_write_json(&self.meta_path(), &meta)?;
         Ok(meta)
     }
@@ -1277,14 +1391,19 @@ impl SlipStore {
         }
         Self::check_cas(&doc, expected_rev, expected_token)?;
 
+        if archived && !doc.archived {
+            let meta = self.load_meta_unlocked()?;
+            let open_count = self.count_open_notes_unlocked(&meta);
+            if open_count <= 1 {
+                return Err(SlipError::LimitExceeded(
+                    "At least 1 open note must remain".into(),
+                ));
+            }
+        }
+
         if !archived && doc.archived {
             let meta = self.load_meta_unlocked()?;
-            let open_count = meta
-                .note_order
-                .iter()
-                .filter_map(|id| self.load_note_unlocked(id).ok())
-                .filter(|d| !d.archived)
-                .count();
+            let open_count = self.count_open_notes_unlocked(&meta);
             if open_count >= meta.max_open_notes {
                 return Err(SlipError::LimitExceeded(format!(
                     "Maximum {} open notes reached",
@@ -1319,92 +1438,24 @@ impl SlipStore {
     pub fn note_diff(&self, note_id: &str, since_rev: u64) -> Result<NoteDiff, SlipError> {
         let _guard = self.lock()?;
         let current = self.load_note_unlocked(note_id)?;
-        let hpath = self
-            .history_dir(note_id)
+        let spath = self
+            .snapshots_dir(note_id)
             .join(format!("rev-{:06}.json", since_rev));
-        if !hpath.exists() {
-            return Err(SlipError::NotFound(format!(
-                "history snapshot {} rev {}",
+        let lpath = self
+            .legacy_history_dir(note_id)
+            .join(format!("rev-{:06}.json", since_rev));
+        let snap_path = if spath.exists() {
+            spath
+        } else if lpath.exists() {
+            lpath
+        } else {
+            return Err(SlipError::SnapshotExpired(format!(
+                "snapshot {} rev {} expired or unavailable",
                 note_id, since_rev
             )));
-        }
-        let before: NoteDoc = serde_json::from_str(&fs::read_to_string(&hpath)?)?;
+        };
+        let before: NoteDoc = serde_json::from_str(&fs::read_to_string(&snap_path)?)?;
         Ok(diff_notes(&before, &current))
-    }
-
-    pub fn list_history(&self, note_id: &str) -> Result<Vec<HistoryEntry>, SlipError> {
-        let _guard = self.lock()?;
-        validate_note_id(note_id)?;
-        let hdir = self.history_dir(note_id);
-        if !hdir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut entries = Vec::new();
-        for e in fs::read_dir(&hdir)? {
-            let path = e?.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Ok(doc) = serde_json::from_str::<NoteDoc>(&text) {
-                    let s = summarize_note(&doc);
-                    entries.push(HistoryEntry {
-                        rev: doc.rev,
-                        updated_at: doc.updated_at,
-                        block_count: s.block_count,
-                        preview: s.preview,
-                    });
-                }
-            }
-        }
-        entries.sort_by(|a, b| b.rev.cmp(&a.rev));
-        Ok(entries)
-    }
-
-    pub fn restore_history(
-        &self,
-        note_id: &str,
-        target_rev: u64,
-        expected_rev: Option<u64>,
-        request_id: Option<String>,
-    ) -> Result<NoteReadView, SlipError> {
-        let _guard = self.lock()?;
-        let mut current = self.load_note_unlocked(note_id)?;
-        let payload_hash = sha256_hex(&serde_json::to_vec(&target_rev)?);
-        if Self::check_receipt(&current, request_id.as_deref(), &payload_hash)? {
-            return Ok(to_read_view(&current));
-        }
-        Self::check_cas(&current, expected_rev, None)?;
-
-        let hpath = self
-            .history_dir(note_id)
-            .join(format!("rev-{:06}.json", target_rev));
-        if !hpath.exists() {
-            return Err(SlipError::NotFound(format!(
-                "history snapshot {} rev {}",
-                note_id, target_rev
-            )));
-        }
-        let snap: NoteDoc = serde_json::from_str(&fs::read_to_string(&hpath)?)?;
-        current.title = snap.title;
-        current.blocks = snap.blocks;
-        current.archived = false;
-        // Revision ALWAYS moves forward monotonically!
-        current.rev += 1;
-        current.updated_at = now_iso();
-        Self::record_receipt(&mut current, request_id, payload_hash);
-        self.write_note_with_history(&current)?;
-        Ok(to_read_view(&current))
-    }
-
-    pub fn read_history_snapshot(&self, note_id: &str, rev: u64) -> Result<NoteDoc, SlipError> {
-        let _guard = self.lock()?;
-        validate_note_id(note_id)?;
-        let hpath = self.history_dir(note_id).join(format!("rev-{:06}.json", rev));
-        if !hpath.exists() {
-            return Err(SlipError::NotFound(format!("snapshot {} rev {}", note_id, rev)));
-        }
-        Ok(serde_json::from_str(&fs::read_to_string(&hpath)?)?)
     }
 }
 
@@ -1592,42 +1643,122 @@ mod tests {
     }
 
     #[test]
-    fn history_restore_advances_revision_monotonically() {
+    fn delete_cas_last_open_guard_reorder_and_snapshot_expired() {
         let dir = tempdir().unwrap();
         let store = SlipStore::new(dir.path().to_path_buf()).unwrap();
+
+        // Missing note -> NOT_FOUND, missing snapshot on existing note -> SNAPSHOT_EXPIRED
+        assert_eq!(store.note_diff("no_such_note", 1).unwrap_err().code(), "NOT_FOUND");
+        assert_eq!(store.note_diff("today", 99).unwrap_err().code(), "SNAPSHOT_EXPIRED");
+
+        // Reorder tabs
+        let meta = store
+            .reorder_notes(vec!["temp".into(), "today".into(), "scratch".into()])
+            .unwrap();
+        assert_eq!(meta.note_order, vec!["temp", "today", "scratch"]);
+
+        // CAS conflict aborts delete
         let _ = store
             .append_blocks(
-                "today",
+                "temp",
                 Some(1),
                 None,
                 vec![BlockInput {
                     id: None,
                     block_type: BlockType::Text,
                     indent: 0,
-                    text: "V2 text".into(),
+                    text: "External update".into(),
                     checked: false,
                 }],
                 None,
             )
             .unwrap();
+        assert_eq!(store.delete_note("temp", 1).unwrap_err().code(), "CONFLICT");
+
+        // Archive scratch, delete temp, then last open note ("today") cannot be archived or deleted
+        let arch = store.archive_note("scratch", Some(1), None, true, None).unwrap();
+        store.delete_note("temp", 2).unwrap();
+        assert_eq!(
+            store.archive_note("today", Some(1), None, true, None).unwrap_err().code(),
+            "LIMIT_EXCEEDED"
+        );
+        assert_eq!(store.delete_note("today", 1).unwrap_err().code(), "LIMIT_EXCEEDED");
+
+        // Archived note IS freely deletable even when only 1 open note remains!
+        store.delete_note("scratch", arch.rev).unwrap();
+        assert_eq!(store.list_notes(true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn diff_detects_pure_reparenting_and_block_type_change() {
+        let dir = tempdir().unwrap();
+        let store = SlipStore::new(dir.path().to_path_buf()).unwrap();
         let _ = store
-            .append_blocks(
+            .replace_note(
+                "today",
+                Some(1),
+                None,
+                vec![
+                    BlockInput {
+                        id: Some("b_t1".into()),
+                        block_type: BlockType::Check,
+                        indent: 0,
+                        text: "Task 1".into(),
+                        checked: false,
+                    },
+                    BlockInput {
+                        id: Some("b_note".into()),
+                        block_type: BlockType::Text,
+                        indent: 1,
+                        text: "Attached note".into(),
+                        checked: false,
+                    },
+                    BlockInput {
+                        id: Some("b_t2".into()),
+                        block_type: BlockType::Check,
+                        indent: 0,
+                        text: "Task 2".into(),
+                        checked: false,
+                    },
+                ],
+                false,
+                None,
+            )
+            .unwrap();
+
+        // Pure re-parenting: move b_note under b_t2 without changing its text or indent,
+        // AND change b_t2 from check -> text
+        let _ = store
+            .patch_note(
                 "today",
                 Some(2),
                 None,
-                vec![BlockInput {
-                    id: None,
-                    block_type: BlockType::Text,
-                    indent: 0,
-                    text: "V3 text".into(),
-                    checked: false,
-                }],
+                vec![
+                    PatchOp::MoveBlock {
+                        block_id: "b_note".into(),
+                        after_block_id: Some("b_t2".into()),
+                    },
+                    PatchOp::ReplaceBlock {
+                        block_id: "b_t2".into(),
+                        block: BlockInput {
+                            id: Some("b_t2".into()),
+                            block_type: BlockType::Text,
+                            indent: 0,
+                            text: "Task 2".into(),
+                            checked: false,
+                        },
+                    },
+                ],
                 None,
             )
             .unwrap();
-        let restored = store.restore_history("today", 2, Some(3), None).unwrap();
-        assert_eq!(restored.rev, 4);
-        assert_eq!(restored.blocks.len(), 1);
-        assert_eq!(restored.blocks[0].block.text, "V2 text");
+
+        let diff = store.note_diff("today", 2).unwrap();
+        let reparented = diff.updated.iter().find(|u| u.block_id == "b_note").unwrap();
+        assert_eq!(reparented.before_parent_id.as_deref(), Some("b_t1"));
+        assert_eq!(reparented.after_parent_id.as_deref(), Some("b_t2"));
+        let retyped = diff.updated.iter().find(|u| u.block_id == "b_t2").unwrap();
+        assert_eq!(retyped.before_type, BlockType::Check);
+        assert_eq!(retyped.after_type, BlockType::Text);
     }
 }

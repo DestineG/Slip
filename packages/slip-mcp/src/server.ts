@@ -210,7 +210,8 @@ export function createSlipMcpServer(opts?: SlipCliOptions): McpServer {
   server.registerTool(
     'note_archive',
     {
-      description: 'Archive or unarchive a sticky note tab (never permanently deletes data).',
+      description:
+        'Archive or unarchive a sticky note tab (never permanently deletes data; enforces at least 1 open note).',
       inputSchema: {
         noteId: z.string().min(1),
         expectedRev: z.number().int().min(1).optional(),
@@ -222,44 +223,6 @@ export function createSlipMcpServer(opts?: SlipCliOptions): McpServer {
     async (input) => {
       try {
         return okJson(await runSlipCli(['archive'], input, opts));
-      } catch (err) {
-        return errJson(err);
-      }
-    },
-  );
-
-  server.registerTool(
-    'note_history',
-    {
-      description: 'List rolling historical revision snapshots for a sticky note.',
-      inputSchema: {
-        noteId: z.string().min(1),
-      },
-    },
-    async ({ noteId }) => {
-      try {
-        return okJson(await runSlipCli(['history', noteId], undefined, opts));
-      } catch (err) {
-        return errJson(err);
-      }
-    },
-  );
-
-  server.registerTool(
-    'note_restore',
-    {
-      description:
-        'Restore a sticky note to a previous revision snapshot (advances rev monotonically).',
-      inputSchema: {
-        noteId: z.string().min(1),
-        targetRev: z.number().int().min(1),
-        expectedRev: z.number().int().min(1).optional(),
-        requestId: z.string().optional(),
-      },
-    },
-    async (input) => {
-      try {
-        return okJson(await runSlipCli(['restore'], input, opts));
       } catch (err) {
         return errJson(err);
       }
