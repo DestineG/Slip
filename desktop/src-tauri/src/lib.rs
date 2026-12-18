@@ -17,6 +17,10 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prefs {
+    #[serde(default = "medium", deserialize_with = "font_size")]
+    pub body_font_size: String,
+    #[serde(default)]
+    autostart_registered_command: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -41,6 +45,8 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            body_font_size: medium(),
+            autostart_registered_command: None,
             always_on_top: false,
             window_x: None,
             window_y: None,
@@ -80,13 +86,50 @@ fn load_prefs_from_disk(path: &PathBuf) -> Prefs {
         .unwrap_or_default()
 }
 
-fn persist_prefs_to_disk(path: &PathBuf, prefs: &Prefs) {
+fn medium() -> String {
+    "medium".into()
+}
+
+fn font_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)?.as_str() {
+        Some(size @ ("small" | "large")) => size.into(),
+        _ => medium(),
+    })
+}
+
+fn optional_font_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    font_size(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PrefsPatch {
+    theme: Option<String>,
+    always_on_top: Option<bool>,
+    #[serde(default, deserialize_with = "optional_font_size")]
+    body_font_size: Option<String>,
+}
+
+fn merge_prefs(mut prefs: Prefs, patch: PrefsPatch) -> Prefs {
+    if let Some(theme) = patch.theme {
+        prefs.theme = theme;
+    }
+    if let Some(pin) = patch.always_on_top {
+        prefs.always_on_top = pin;
+    }
+    if let Some(size) = patch.body_font_size {
+        prefs.body_font_size = size;
+    }
+    prefs
+}
+
+fn persist_prefs_to_disk(path: &PathBuf, prefs: &Prefs) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
-        let _ = fs::write(path, bytes);
-    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(prefs)?)?;
+    fs::rename(tmp, path)
 }
 
 #[tauri::command]
@@ -117,7 +160,10 @@ fn delete_note(
 }
 
 #[tauri::command]
-fn list_notes(state: State<'_, AppState>, include_archived: bool) -> Result<Vec<NoteSummary>, String> {
+fn list_notes(
+    state: State<'_, AppState>,
+    include_archived: bool,
+) -> Result<Vec<NoteSummary>, String> {
     state.store.list_notes(include_archived).map_err(map_err)
 }
 
@@ -177,15 +223,81 @@ fn get_prefs(state: State<'_, AppState>) -> Prefs {
 }
 
 #[tauri::command]
-fn save_prefs(app: AppHandle, state: State<'_, AppState>, prefs: Prefs) -> Prefs {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(prefs.always_on_top);
-    }
+fn patch_prefs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: PrefsPatch,
+) -> Result<Prefs, String> {
     let mut guard = state.prefs.lock().unwrap();
-    *guard = prefs.clone();
-    persist_prefs_to_disk(&state.prefs_path, &prefs);
-    prefs
+    commit_patch(
+        &mut guard,
+        patch,
+        |value| {
+            app.get_webview_window("main")
+                .ok_or("主窗口不可用")?
+                .set_always_on_top(value)
+                .map_err(|e| e.to_string())
+        },
+        |next| {
+            persist_prefs_to_disk(&state.prefs_path, next).map_err(|e| format!("保存偏好失败 {e}"))
+        },
+    )
 }
+
+fn commit_patch(
+    current: &mut Prefs,
+    patch: PrefsPatch,
+    mut set_pin: impl FnMut(bool) -> Result<(), String>,
+    persist: impl FnOnce(&Prefs) -> Result<(), String>,
+) -> Result<Prefs, String> {
+    let pin = patch.always_on_top;
+    let next = merge_prefs(current.clone(), patch);
+    if let Some(value) = pin {
+        set_pin(value)?;
+    }
+    if let Err(error) = persist(&next) {
+        if pin.is_some() {
+            set_pin(current.always_on_top).map_err(|e| format!("{error}，恢复置顶失败 {e}"))?;
+        }
+        return Err(error);
+    }
+    *current = next.clone();
+    Ok(next)
+}
+
+#[cfg(windows)]
+fn explorer_path(root: Option<std::ffi::OsString>) -> PathBuf {
+    root.map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
+}
+
+#[tauri::command]
+fn get_app_info(state: State<'_, AppState>) -> serde_json::Value {
+    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"dataDir":state.store.root().display().to_string()})
+}
+
+#[tauri::command]
+async fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.store.root();
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let program = explorer_path(std::env::var_os("SystemRoot"));
+    #[cfg(not(windows))]
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+mod startup;
 
 #[tauri::command]
 fn hide_window(app: AppHandle) {
@@ -333,11 +445,21 @@ pub fn run() {
             }
 
             // System tray
-            let show_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏 (Ctrl+Alt+N)", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(
+                app,
+                "toggle",
+                "显示 / 隐藏 (Ctrl+Alt+N)",
+                true,
+                None::<&str>,
+            )?;
             let new_item = MenuItem::with_id(app, "new_note", "新建便签", true, None::<&str>)?;
             let pin_item = MenuItem::with_id(app, "toggle_pin", "置顶切换", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Slip", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &new_item, &pin_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_item, &new_item, &pin_item, &settings_item, &quit_item],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("slip-tray")
                 .menu(&menu)
@@ -348,6 +470,10 @@ pub fn run() {
                     "new_note" => {
                         show_main_window(app);
                         let _ = app.emit("slip:tray-new-note", ());
+                    }
+                    "settings" => {
+                        show_main_window(app);
+                        let _ = app.emit("slip:open-settings", ());
                     }
                     "toggle_pin" => {
                         let _ = app.emit("slip:tray-toggle-pin", ());
@@ -383,11 +509,13 @@ pub fn run() {
             // Global shortcut Ctrl+Alt+N (graceful fallback if occupied)
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
             let sc_handle = handle.clone();
-            let _ = app.global_shortcut().on_shortcut(shortcut, move |_app, _sc, ev| {
-                if ev.state() == ShortcutState::Pressed {
-                    toggle_main_window(&sc_handle);
-                }
-            });
+            let _ = app
+                .global_shortcut()
+                .on_shortcut(shortcut, move |_app, _sc, ev| {
+                    if ev.state() == ShortcutState::Pressed {
+                        toggle_main_window(&sc_handle);
+                    }
+                });
 
             // Persist window position & hide to tray on close
             if let Some(win) = app.get_webview_window("main") {
@@ -408,7 +536,9 @@ pub fn run() {
                             let mut guard = state.prefs.lock().unwrap();
                             guard.window_x = Some(pos.x);
                             guard.window_y = Some(pos.y);
-                            persist_prefs_to_disk(&state.prefs_path, &guard);
+                            if let Err(e) = persist_prefs_to_disk(&state.prefs_path, &guard) {
+                                eprintln!("保存窗口位置失败 {e}");
+                            }
                         }
                     }
                     WindowEvent::Resized(size) => {
@@ -417,7 +547,9 @@ pub fn run() {
                             let mut guard = state.prefs.lock().unwrap();
                             guard.window_w = Some(size.width);
                             guard.window_h = Some(size.height);
-                            persist_prefs_to_disk(&state.prefs_path, &guard);
+                            if let Err(e) = persist_prefs_to_disk(&state.prefs_path, &guard) {
+                                eprintln!("保存窗口位置失败 {e}");
+                            }
                         }
                     }
                     _ => {}
@@ -438,9 +570,97 @@ pub fn run() {
             archive_note,
             merge_blocks,
             get_prefs,
-            save_prefs,
+            patch_prefs,
+            get_app_info,
+            open_data_dir,
+            startup::get_autostart_status,
+            startup::set_autostart,
             hide_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Slip desktop application");
+}
+
+#[test]
+fn font_patch_preserves_geometry() {
+    let prefs:Prefs=serde_json::from_value(serde_json::json!({"windowX":-6,"windowY":12,"windowW":310,"windowH":550,"theme":"charcoal","alwaysOnTop":true})).unwrap();
+    assert_eq!(prefs.body_font_size, "medium");
+    let mut expected = serde_json::to_value(&prefs).unwrap();
+    for (size, want) in [("large", "large"), ("invalid", "medium")] {
+        let next = merge_prefs(
+            prefs.clone(),
+            serde_json::from_value(serde_json::json!({"bodyFontSize":size})).unwrap(),
+        );
+        expected["bodyFontSize"] = want.into();
+        assert_eq!(serde_json::to_value(next).unwrap(), expected);
+    }
+    expected["bodyFontSize"] = false.into();
+    assert_eq!(
+        serde_json::from_value::<Prefs>(expected)
+            .unwrap()
+            .body_font_size,
+        "medium"
+    );
+}
+
+#[test]
+fn commit_uses_memory_and_rolls_back_pin() {
+    let mut prefs = Prefs {
+        window_x: Some(123),
+        window_y: Some(-456),
+        window_w: Some(456),
+        window_h: Some(789),
+        ..Prefs::default()
+    };
+    let patch = || serde_json::from_str::<PrefsPatch>(r#"{"alwaysOnTop":true}"#).unwrap();
+    assert!(commit_patch(
+        &mut prefs,
+        patch(),
+        |_| Err("window".into()),
+        |_| panic!("unexpected write")
+    )
+    .is_err());
+    assert!(!prefs.always_on_top);
+    let mut pins = vec![];
+    assert!(commit_patch(
+        &mut prefs,
+        patch(),
+        |v| {
+            pins.push(v);
+            Ok(())
+        },
+        |_| Err("disk".into())
+    )
+    .is_err());
+    assert_eq!(pins, [true, false]);
+    assert!(!prefs.always_on_top);
+    commit_patch(
+        &mut prefs,
+        patch(),
+        |_| Ok(()),
+        |next| {
+            assert_eq!(
+                (next.window_x, next.window_y, next.window_w, next.window_h),
+                (Some(123), Some(-456), Some(456), Some(789))
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(prefs.always_on_top);
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_is_absolute() {
+    assert_eq!(
+        explorer_path(Some(r"D:\System".into())),
+        PathBuf::from(r"D:\System\explorer.exe")
+    );
+    for root in [None, Some("relative".into())] {
+        assert_eq!(
+            explorer_path(root),
+            PathBuf::from(r"C:\Windows\explorer.exe")
+        );
+    }
 }

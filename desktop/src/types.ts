@@ -64,7 +64,16 @@ export interface MergeResult {
   remoteChangedIds: string[];
 }
 
+export interface AutostartStatus {
+  state: 'enabled' | 'disabled' | 'stale_path' | 'conflict' | 'unsupported';
+  supported: boolean;
+  currentPath: string | null;
+  registeredValue: string | null;
+  isDevBuild: boolean;
+}
+
 export interface Prefs {
+  bodyFontSize: 'small' | 'medium' | 'large';
   theme: 'paper' | 'charcoal';
   alwaysOnTop: boolean;
   windowX?: number | null;

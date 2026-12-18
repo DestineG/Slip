@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
+  AutostartStatus,
   Block,
   BlockInput,
   MergeResult,
@@ -65,9 +66,14 @@ export const slipApi = {
   getPrefs(): Promise<Prefs> {
     return invoke<Prefs>('get_prefs');
   },
-  savePrefs(prefs: Prefs): Promise<Prefs> {
-    return invoke<Prefs>('save_prefs', { prefs });
+  patchPrefs(patch: Partial<Pick<Prefs, 'theme' | 'alwaysOnTop' | 'bodyFontSize'>>) {
+    return invoke<Prefs>('patch_prefs', { patch });
   },
+  getAppInfo: () => invoke<{ version: string; dataDir: string }>('get_app_info'),
+  openDataDir: () => invoke<void>('open_data_dir'),
+  getAutostartStatus: () => invoke<AutostartStatus>('get_autostart_status'),
+  setAutostart: (enabled: boolean) => invoke<AutostartStatus>('set_autostart', { enabled }),
+  onOpenSettings: (handler: () => void) => listen('slip:open-settings', handler),
   hideWindow(): Promise<void> {
     return invoke<void>('hide_window');
   },

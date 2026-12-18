@@ -22,6 +22,7 @@ import type {
   NoteReadView,
   NoteSummary,
   Prefs,
+  AutostartStatus,
 } from './types';
 
 const TAB_COLORS = ['amber', 'violet', 'slate', 'sage', 'rose', 'sky', 'ochre'] as const;
@@ -58,6 +59,16 @@ function isDocBlank(blocks: Block[]): boolean {
   return blocks.every((b) => b.type !== 'divider' && b.text.trim().length === 0);
 }
 
+function ArchiveIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none">
+      <rect x="2.2" y="3" width="11.6" height="2.6" rx="0.8" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M3.4 5.6V12.2C3.4 12.7 3.8 13.1 4.3 13.1H11.7C12.2 13.1 12.6 12.7 12.6 12.2V5.6" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M6.4 8.6H9.6" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export default function App() {
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [archivedNotes, setArchivedNotes] = useState<NoteSummary[]>([]);
@@ -65,6 +76,7 @@ export default function App() {
   const [activeDoc, setActiveDoc] = useState<NoteReadView | null>(null);
   const [prefs, setPrefs] = useState<Prefs>({
     theme: 'paper',
+    bodyFontSize: 'medium',
     alwaysOnTop: false,
     hotkey: 'Ctrl+Alt+N',
   });
@@ -79,7 +91,10 @@ export default function App() {
   const [renameDraft, setRenameDraft] = useState('');
   const renameInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Upward popovers: context menu & [⌃] folio deck
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [info, setInfo] = useState<Awaited<ReturnType<typeof slipApi.getAppInfo>>>();
+  const [startup, setStartup] = useState<AutostartStatus>();
+  const [busy, setBusy] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ noteId: string; x: number } | null>(null);
   const [folioOpen, setFolioOpen] = useState(false);
   const [folioTab, setFolioTab] = useState<'active' | 'archived'>('active');
@@ -171,7 +186,13 @@ export default function App() {
     [],
   );
 
-  const flushSaveRef = useRef<() => Promise<void>>(async () => {});
+  const flushSaveRef = useRef<() => Promise<boolean>>(async () => false);
+  const pendingSave = useRef<Promise<boolean> | null>(null);
+  const navigation = useRef(0);
+  const reportFailure = useCallback((text: string) => {
+    setFolioOpen(false);
+    showToast(text, 3200, true);
+  }, [showToast]);
 
   const editor = useEditor({
     extensions,
@@ -298,14 +319,27 @@ export default function App() {
 
   const loadNote = useCallback(
     async (noteId: string) => {
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
+      const request = ++navigation.current;
+      if (!(await flushSaveRef.current()) || request !== navigation.current) return false;
+      let doc: NoteReadView;
+      try {
+        doc = await slipApi.readNote(noteId);
+        if (request !== navigation.current) return false;
+        if (dirtyRef.current || isComposingRef.current) {
+          reportFailure('正文有新编辑，请稍后再切换');
+          return false;
+        }
+        await slipApi.setActiveNote(doc.id);
+        if (request !== navigation.current) return false;
+        if (dirtyRef.current || isComposingRef.current) {
+          await slipApi.setActiveNote(activeNoteIdRef.current);
+          reportFailure('正文有新编辑，请稍后再切换');
+          return false;
+        }
+      } catch {
+        reportFailure('切换便签失败，请重试');
+        return false;
       }
-      if (dirtyRef.current && baseDocRef.current && baseDocRef.current.id !== noteId) {
-        await flushSaveRef.current();
-      }
-      const doc = await slipApi.readNote(noteId);
       activeNoteIdRef.current = doc.id;
       baseDocRef.current = doc;
       lastSavedRevRef.current = doc.rev;
@@ -321,18 +355,19 @@ export default function App() {
         return next;
       });
       applyDocToEditor(doc);
-      await slipApi.setActiveNote(doc.id).catch(() => {});
 
       window.requestAnimationFrame(() => {
         const btn = tabBtnRefs.current.get(doc.id);
         btn?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
         updateDockMetrics();
       });
+      return true;
     },
-    [applyDocToEditor, updateDockMetrics],
+    [applyDocToEditor, reportFailure, updateDockMetrics],
   );
 
-  const handleExternalChange = useCallback(async () => {
+  const handleExternalChange = useCallback(async (autoSave = true) => {
+    if (autoSave && pendingSave.current) await pendingSave.current;
     if (!editor || !baseDocRef.current) return;
     if (isComposingRef.current) {
       pendingExternalSyncRef.current = true;
@@ -341,8 +376,8 @@ export default function App() {
 
     const noteId = activeNoteIdRef.current;
     await refreshNoteLists(true);
-    const remote = await slipApi.readNote(noteId).catch(() => null);
-    if (!remote) return;
+    const remote = await slipApi.readNote(noteId);
+    if (noteId !== activeNoteIdRef.current || (autoSave && pendingSave.current)) return;
 
     if (remote.rev <= lastSavedRevRef.current) {
       return;
@@ -386,10 +421,13 @@ export default function App() {
     // Unsaved local edits -> Rust slip-core 3-way merge
     const baseBlocks = baseDocRef.current.blocks;
     const baseMap = new Map(baseBlocks.map((b) => [b.id, b]));
-    const localInputs = tipTapDocToBlockInputs(editor.state.doc);
+    const source = editor.state.doc;
+    const localInputs = tipTapDocToBlockInputs(source);
     const localBlocks = blockInputsToBlocks(localInputs, baseMap);
 
     const merge = await slipApi.mergeBlocks(baseBlocks, localBlocks, remote.blocks);
+    if (source !== editor.state.doc || noteId !== activeNoteIdRef.current ||
+        remote.rev <= lastSavedRevRef.current || (autoSave && pendingSave.current)) return;
     baseDocRef.current = remote;
     lastSavedRevRef.current = remote.rev;
     setActiveDoc({ ...remote, blocks: merge.mergedBlocks });
@@ -406,34 +444,59 @@ export default function App() {
     }
 
     dirtyRef.current = true;
-    void flushSaveRef.current();
+    if (autoSave) void flushSaveRef.current();
   }, [applyDocToEditor, editor, refreshNoteLists]);
 
-  flushSaveRef.current = async () => {
-    if (!editor || !baseDocRef.current || !dirtyRef.current) return;
-    if (isComposingRef.current) return;
-
-    const noteId = baseDocRef.current.id;
-    const expectedRev = baseDocRef.current.rev;
-    const inputs = tipTapDocToBlockInputs(editor.state.doc);
-    dirtyRef.current = false;
-
-    try {
-      const saved = await slipApi.saveBlocks(noteId, expectedRev, inputs);
-      baseDocRef.current = saved;
-      lastSavedRevRef.current = saved.rev;
-      setActiveDoc(saved);
-      void refreshNoteLists(false);
-    } catch (err) {
-      const msg = String(err);
-      if (msg.includes('CONFLICT')) {
-        dirtyRef.current = true;
-        await handleExternalChange();
-      } else {
-        dirtyRef.current = true;
-        showToast('保存遇到问题，请重试');
-      }
+  // Every navigation joins the same write, including a debounced save already in flight.
+  flushSaveRef.current = () => {
+    if (pendingSave.current) return pendingSave.current;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
+    const save = async () => {
+      if (isComposingRef.current) {
+        reportFailure('请先完成当前输入');
+        return false;
+      }
+      while (dirtyRef.current) {
+        const base = baseDocRef.current;
+        if (!editor || !base || isComposingRef.current) {
+          reportFailure('正文尚未保存，请稍后重试');
+          return false;
+        }
+        const source = editor.state.doc;
+        try {
+          const saved = await slipApi.saveBlocks(base.id, base.rev, tipTapDocToBlockInputs(source));
+          if (base !== baseDocRef.current) {
+            reportFailure('便签已更新，请重试保存');
+            return false;
+          }
+          baseDocRef.current = saved;
+          lastSavedRevRef.current = saved.rev;
+          dirtyRef.current = editor.state.doc !== source;
+          setActiveDoc(saved);
+          void refreshNoteLists(false).catch(() => showToast('便签列表刷新失败'));
+        } catch (err) {
+          if (String(err).includes('CONFLICT')) {
+            // Rebase without recursively saving or allowing the original navigation to proceed.
+            try {
+              await handleExternalChange(false);
+            } catch {
+              reportFailure('读取外部更新失败，编辑已保留');
+              return false;
+            }
+            reportFailure('保存冲突，编辑已保留，请确认后重试');
+          } else {
+            reportFailure('保存失败，编辑已保留，请重试');
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+    pendingSave.current = save().finally(() => { pendingSave.current = null; });
+    return pendingSave.current;
   };
 
   // Commit any pending deferred delete (enforces strict CAS in slip-core!)
@@ -486,6 +549,7 @@ export default function App() {
   const handleUndoPendingAction = useCallback(async () => {
     const action = pendingActionRef.current;
     if (!action) return;
+    if (!(await flushSaveRef.current()) || pendingActionRef.current !== action) return;
     pendingActionRef.current = null;
     if (pendingTimerRef.current) {
       window.clearTimeout(pendingTimerRef.current);
@@ -497,7 +561,7 @@ export default function App() {
     if (action.kind === 'delete') {
       // Nothing was deleted on disk yet -> instant lossless restore!
       if (action.wasActive) {
-        await loadNote(action.note.id);
+        if (!(await loadNote(action.note.id))) return;
       }
       showToast(`已撤销删除「${action.note.title}」`, 1600);
     } else if (action.kind === 'archive') {
@@ -505,7 +569,7 @@ export default function App() {
         const latest = await slipApi.readNote(action.note.id);
         await slipApi.archiveNote(action.note.id, latest.rev, false);
         await refreshNoteLists(false);
-        await loadNote(action.note.id);
+        if (!(await loadNote(action.note.id))) return;
         showToast(`已放回「${action.note.title}」`, 1600);
       } catch {
         showToast('撤销归档失败');
@@ -606,7 +670,7 @@ export default function App() {
       setIsComposingState(false);
       if (pendingExternalSyncRef.current) {
         pendingExternalSyncRef.current = false;
-        void handleExternalChange();
+        void handleExternalChange().catch(() => showToast('读取外部更新失败'));
       } else if (dirtyRef.current) {
         if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = window.setTimeout(() => {
@@ -620,7 +684,7 @@ export default function App() {
       dom.removeEventListener('compositionstart', onStart);
       dom.removeEventListener('compositionend', onEnd);
     };
-  }, [editor, handleExternalChange]);
+  }, [editor, handleExternalChange, showToast]);
 
   // Recalculate dock overflow & close context menu on window resize / DPR change
   useEffect(() => {
@@ -633,10 +697,46 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, [updateDockMetrics, visibleNotes.length, activeNoteId]);
 
+  const openSettings = useCallback(() => {
+    setCtxMenu(null);
+    setFolioOpen(false);
+    setSettingsOpen(true);
+  }, []);
+
+  useEffect(() => {
+    const subscription = slipApi.onOpenSettings(openSettings);
+    return () => { void subscription.then((off) => off()); };
+  }, [openSettings]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    let live = true;
+    setStartup(undefined);
+    slipApi.getAutostartStatus().then((status) => {
+      if (live) setStartup(status);
+    }).catch(() => live && showToast('无法读取开机自启状态'));
+    slipApi.getAppInfo().then((data) => {
+      if (live) setInfo(data);
+    }).catch(() => live && showToast('无法读取应用信息'));
+    return () => { live = false; };
+  }, [settingsOpen, showToast]);
+
+  const changeStartup = async (enabled: boolean) => {
+    setBusy(true);
+    try {
+      setStartup(await slipApi.setAutostart(enabled));
+    } catch (error) {
+      showToast('开机自启设置失败 ' + String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // Close popovers on outside click
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
+      if (!target.closest('.slip-settings-pop, .slip-settings-trigger')) setSettingsOpen(false);
       if (ctxMenu && !target.closest('.slip-ctx-menu')) {
         setCtxMenu(null);
       }
@@ -648,21 +748,19 @@ export default function App() {
     return () => window.removeEventListener('mousedown', onDown);
   }, [ctxMenu, folioOpen]);
 
-  const handleTogglePin = useCallback(async () => {
-    const next: Prefs = { ...prefs, alwaysOnTop: !prefs.alwaysOnTop };
-    const saved = await slipApi.savePrefs(next);
-    setPrefs(saved);
-    showToast(saved.alwaysOnTop ? '已置顶' : '已取消置顶', 1400);
-  }, [prefs, showToast]);
+  const updatePrefs = useCallback(async (patch: Parameters<typeof slipApi.patchPrefs>[0]) => {
+    try {
+      const saved = await slipApi.patchPrefs(patch);
+      setPrefs(saved);
+      if (patch.alwaysOnTop !== undefined) showToast(saved.alwaysOnTop ? '已置顶' : '已取消置顶', 1400);
+    } catch (error) {
+      showToast('设置保存失败 ' + String(error));
+    }
+  }, [showToast]);
 
-  const handleToggleTheme = useCallback(async () => {
-    const next: Prefs = {
-      ...prefs,
-      theme: prefs.theme === 'paper' ? 'charcoal' : 'paper',
-    };
-    const saved = await slipApi.savePrefs(next);
-    setPrefs(saved);
-  }, [prefs]);
+  const handleTogglePin = useCallback(() => updatePrefs({ alwaysOnTop: !prefs.alwaysOnTop }),
+    [prefs.alwaysOnTop, updatePrefs]);
+  const handleToggleTheme = () => updatePrefs({ theme: prefs.theme === 'paper' ? 'charcoal' : 'paper' });
 
   const handleCreateNote = useCallback(async () => {
     if (pendingActionRef.current) {
@@ -676,9 +774,10 @@ export default function App() {
     const color =
       TAB_COLORS.find((c) => !used.has(c)) ?? TAB_COLORS[visibleNotes.length % TAB_COLORS.length];
     try {
+      if (!(await flushSaveRef.current())) return;
       const created = await slipApi.createNote(`便签 ${visibleNotes.length + 1}`, color);
       await refreshNoteLists(false);
-      await loadNote(created.id);
+      if (!(await loadNote(created.id))) return;
       setFolioOpen(false);
       setRenamingId(created.id);
       setRenameDraft(created.title);
@@ -700,7 +799,7 @@ export default function App() {
     setRenamingId(null);
     if (!targetId || !nextTitle) return;
     if (targetId === activeNoteIdRef.current && dirtyRef.current) {
-      await flushSaveRef.current();
+      if (!(await flushSaveRef.current())) return;
     }
     const doc = await slipApi.readNote(targetId);
     if (doc.title === nextTitle) return;
@@ -728,7 +827,7 @@ export default function App() {
     async (noteId: string, color: string) => {
       setCtxMenu(null);
       if (noteId === activeNoteIdRef.current && dirtyRef.current) {
-        await flushSaveRef.current();
+        if (!(await flushSaveRef.current())) return;
       }
       const doc = await slipApi.readNote(noteId);
       if (doc.color === color) return;
@@ -775,7 +874,7 @@ export default function App() {
     async (noteId: string) => {
       setCtxMenu(null);
       if (noteId === activeNoteIdRef.current && dirtyRef.current) {
-        await flushSaveRef.current();
+        if (!(await flushSaveRef.current())) return;
       }
       const doc = await slipApi.readNote(noteId);
       await navigator.clipboard.writeText(doc.markdown || '').catch(() => {});
@@ -784,47 +883,48 @@ export default function App() {
     [showToast],
   );
 
-  const handleArchiveNote = useCallback(
-    async (note: NoteSummary) => {
+  const changeArchive = useCallback(
+    async (note: NoteSummary, archive: boolean) => {
       setCtxMenu(null);
-      if (pendingActionRef.current) {
-        await commitPendingAction();
-      }
-      if (visibleNotes.length <= 1) {
+      if (archive && visibleNotes.length <= 1) {
         showToast('至少保留一张便签');
         return;
       }
-      if (note.id === activeNoteIdRef.current && dirtyRef.current) {
-        await flushSaveRef.current();
-      }
-      const latest = await slipApi.readNote(note.id);
-      await slipApi.archiveNote(note.id, latest.rev, true);
-      const all = await refreshNoteLists(false);
-      if (note.id === activeNoteIdRef.current) {
-        const nextOpen = all.find((n) => !n.archived && n.id !== note.id);
-        if (nextOpen) await loadNote(nextOpen.id);
-      }
-      schedulePendingAction({ kind: 'archive', note, expectedRev: latest.rev + 1 }, 4500);
-    },
-    [commitPendingAction, loadNote, refreshNoteLists, schedulePendingAction, showToast, visibleNotes.length],
-  );
-
-  const handleUnarchive = useCallback(
-    async (note: NoteSummary) => {
-      if (pendingActionRef.current) {
-        await commitPendingAction();
-      }
-      if (visibleNotes.length >= 7) {
+      if (!archive && visibleNotes.length >= 7) {
         showToast('已满 7 张便签，请先归档或删除一张');
         return;
       }
-      await slipApi.archiveNote(note.id, note.rev, false);
-      await refreshNoteLists(false);
-      await loadNote(note.id);
-      setFolioOpen(false);
-      showToast(`已放回「${note.title}」`, 1600);
+      try {
+        if (pendingActionRef.current) await commitPendingAction();
+        if (!(await flushSaveRef.current())) return;
+        const latest = archive ? await slipApi.readNote(note.id) : note;
+        if (dirtyRef.current || isComposingRef.current) {
+          reportFailure('正文有新编辑，请稍后重试');
+          return;
+        }
+        const changed = await slipApi.archiveNote(note.id, latest.rev, archive);
+        setToast(null);
+        const all = await refreshNoteLists(false);
+        if (archive) {
+          if (note.id === activeNoteIdRef.current) {
+            const next = all.find((n) => !n.archived && n.id !== note.id);
+            if (!next) {
+              reportFailure('已归档，未找到可切换的便签');
+              return;
+            }
+            if (!(await loadNote(next.id))) return;
+          }
+          schedulePendingAction({ kind: 'archive', note, expectedRev: changed.rev }, 4500);
+        } else if (await loadNote(note.id)) {
+          setFolioOpen(false);
+          showToast(`已放回「${note.title}」`, 1600);
+        }
+      } catch (error) {
+        const reason = String(error).includes('CONFLICT') ? '便签已被外部更新' : '请重试';
+        reportFailure((archive ? '归档失败，' : '恢复失败，') + reason);
+      }
     },
-    [commitPendingAction, loadNote, refreshNoteLists, showToast, visibleNotes.length],
+    [commitPendingAction, loadNote, refreshNoteLists, reportFailure, schedulePendingAction, showToast, visibleNotes.length],
   );
 
   // Unified Delete / Clear flow with IME wait + in-flight save flush + CAS 5s undo!
@@ -838,15 +938,7 @@ export default function App() {
       if (pendingActionRef.current) {
         await commitPendingAction();
       }
-      if (note.id === activeNoteIdRef.current) {
-        if (saveTimerRef.current) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        if (dirtyRef.current) {
-          await flushSaveRef.current();
-        }
-      }
+      if (note.id === activeNoteIdRef.current && !(await flushSaveRef.current())) return;
 
       const latest = await slipApi.readNote(note.id);
       const blank = isDocBlank(latest.blocks);
@@ -886,7 +978,7 @@ export default function App() {
           const all = await refreshNoteLists(false);
           if (wasActive) {
             const nextOpen = all.find((n) => !n.archived && n.id !== note.id);
-            if (nextOpen) await loadNote(nextOpen.id);
+            if (nextOpen && !(await loadNote(nextOpen.id))) return;
           }
           showToast(`已删除「${latest.title}」`, 1500);
         } catch (err) {
@@ -906,7 +998,7 @@ export default function App() {
       if (wasActive) {
         const nextOpen = visibleNotes.find((n) => n.id !== note.id);
         if (nextOpen) {
-          await loadNote(nextOpen.id);
+          if (!(await loadNote(nextOpen.id))) return;
         }
       }
       schedulePendingAction(
@@ -1018,7 +1110,7 @@ export default function App() {
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
     void slipApi.onFsChanged(() => {
-      void handleExternalChange();
+      void handleExternalChange().catch(() => showToast('读取外部更新失败'));
     }).then((u) => unlisteners.push(u));
     void slipApi.onTrayNewNote(() => {
       void handleCreateNote();
@@ -1032,7 +1124,7 @@ export default function App() {
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [commitPendingAction, handleCreateNote, handleExternalChange, handleTogglePin]);
+  }, [commitPendingAction, handleCreateNote, handleExternalChange, handleTogglePin, showToast]);
 
   // Global keyboard shortcuts inside Slip window
   useEffect(() => {
@@ -1058,6 +1150,8 @@ export default function App() {
       } else if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
         setCtxMenu(null);
+        setSettingsOpen(false);
+        setFolioTab('active');
         setFolioOpen((v) => !v);
       } else if (e.key === 'F2' && !renamingId) {
         const cur = visibleNotes.find((n) => n.id === activeNoteIdRef.current);
@@ -1069,7 +1163,10 @@ export default function App() {
         e.preventDefault();
         void handleTogglePin();
       } else if (e.key === 'Escape') {
-        if (ctxMenu) {
+        if (settingsOpen) {
+          e.preventDefault();
+          setSettingsOpen(false);
+        } else if (ctxMenu) {
           e.preventDefault();
           setCtxMenu(null);
         } else if (folioOpen) {
@@ -1081,6 +1178,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    settingsOpen,
     ctxMenu,
     folioOpen,
     handleCreateNote,
@@ -1153,6 +1251,7 @@ export default function App() {
   const openContextMenu = (e: React.MouseEvent, noteId: string) => {
     e.preventDefault();
     e.stopPropagation();
+    setSettingsOpen(false);
     setFolioOpen(false);
     const shellRect = shellRef.current?.getBoundingClientRect();
     const rawX = shellRect ? e.clientX - shellRect.left : 16;
@@ -1174,15 +1273,14 @@ export default function App() {
   const ctxIsBlankActive =
     ctxNote && ctxNote.id === activeNoteId && activeDoc ? isDocBlank(activeDoc.blocks) : false;
 
-  const showFolioTrigger =
-    visibleNotes.length >= 4 || overflowLeft || overflowRight || visibleArchived.length > 0;
 
   return (
     <div
       ref={shellRef}
+      data-font-size={prefs.bodyFontSize}
       className={[
         'slip-shell',
-        isCalm && !folioOpen && !ctxMenu && !renamingId ? 'is-calm' : 'is-hot',
+        isCalm && !settingsOpen && !folioOpen && !ctxMenu && !renamingId ? 'is-calm' : 'is-hot',
         isTyping ? 'is-typing' : '',
         isComposingState ? 'is-composing' : '',
       ]
@@ -1196,12 +1294,12 @@ export default function App() {
         setIsCalm(false);
       }}
       onMouseLeave={() => {
-        if (folioOpen || ctxMenu || renamingId) return;
+        if (settingsOpen || folioOpen || ctxMenu || renamingId) return;
         if (calmTimerRef.current) window.clearTimeout(calmTimerRef.current);
         calmTimerRef.current = window.setTimeout(() => setIsCalm(true), 1150);
       }}
     >
-      {/* Top Quiet Crown (28px): pure paper drag strip + 3 minimal OS controls */}
+      {/* Top Quiet Crown (28px): pure paper drag strip + 4 minimal OS controls */}
       <header className="slip-crown" onMouseDown={handleCrownMouseDown}>
         <div className="slip-crown-drag">
           {activeOffscreen && activeNoteSummary && (
@@ -1269,6 +1367,14 @@ export default function App() {
             )}
           </button>
 
+          <button type="button" title="设置" aria-label="设置" aria-expanded={settingsOpen}
+            className={'slip-crown-btn slip-settings-trigger' + (settingsOpen ? ' is-active' : '')}
+            onClick={() => settingsOpen ? setSettingsOpen(false) : openSettings()}>
+            <svg width="12.5" height="12.5" viewBox="0 0 12.5 12.5" fill="none" stroke="currentColor" strokeWidth="1.25">
+              <path d="M1 3.5H3M6 3.5H11.5M1 9H6.5M9.5 9H11.5" strokeLinecap="round" />
+              <circle cx="4.5" cy="3.5" r="1.5" /><circle cx="8" cy="9" r="1.5" />
+            </svg>
+          </button>
           <button
             type="button"
             className="slip-crown-btn is-hide-btn"
@@ -1281,6 +1387,39 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {settingsOpen && (
+        <section className="slip-settings-pop" aria-label="设置">
+          <div className="settings-row">正文字号
+            <div className="font-options">
+              {(['small', 'medium', 'large'] as const).map((size, i) => (
+                <button type="button" key={size} aria-pressed={prefs.bodyFontSize === size}
+                  onClick={() => void updatePrefs({ bodyFontSize: size })}>{'小中大'[i]}</button>
+              ))}
+            </div>
+          </div>
+          <div className="settings-row">开机自启
+            {startup?.state === 'conflict' ? <small>启动项已被占用</small>
+              : startup?.state === 'unsupported' ? <small>当前系统不支持</small>
+              : <button type="button" className="startup-toggle" role="switch" aria-label="开机自启"
+                  aria-checked={startup?.state === 'enabled' || startup?.state === 'stale_path'}
+                  title={startup?.isDevBuild ? '仅正式版支持修改开机自启' : undefined}
+                  disabled={!startup?.supported || busy || startup.isDevBuild}
+                  onClick={() => void changeStartup(startup?.state === 'disabled')} />}
+          </div>
+          {startup?.state === 'stale_path' && (
+            <div className="settings-row stale">启动路径已变更
+              <button type="button" disabled={busy || startup.isDevBuild} onClick={() => void changeStartup(true)}>{startup.isDevBuild ? '仅正式版可更新' : '更新路径'}</button>
+            </div>
+          )}
+          <hr />
+          <button type="button" className="settings-row open-dir" title={info?.dataDir}
+            onClick={() => void slipApi.openDataDir().catch(() => showToast('无法打开本地数据目录'))}>
+            打开本地数据目录 ↗
+          </button>
+          <footer>轻笺 Slip v{info?.version ?? '…'} · Ctrl+Alt+N 唤起</footer>
+        </section>
+      )}
 
       {/* Quiet Main Paper Canvas */}
       <main
@@ -1327,13 +1466,15 @@ export default function App() {
       )}
 
       {/* Subtle Floating Toast / 5s Undo Bar (bottom: 46px — never collides with 36px dock!) */}
-      {conflicts.length === 0 && (pendingAction || remoteUndo || toast) && (
+      {(conflicts.length === 0 || toast?.amberDot) && (pendingAction || remoteUndo || toast) && (
         <div
-          className={`slip-toast ${pendingAction ? 'has-progress' : ''} ${pendingPaused ? 'is-paused' : ''}`}
+          className={`slip-toast ${toast?.amberDot ? 'is-alert' : ''} ${pendingAction ? 'has-progress' : ''} ${pendingPaused ? 'is-paused' : ''}`}
           onMouseEnter={pendingAction ? pausePendingTimer : undefined}
           onMouseLeave={pendingAction ? resumePendingTimer : undefined}
         >
-          {pendingAction ? (
+          {toast?.amberDot ? (
+            <><span className="slip-toast-dot" /><span>{toast.text}</span></>
+          ) : pendingAction ? (
             <>
               <span>
                 {pendingAction.kind === 'delete'
@@ -1367,7 +1508,6 @@ export default function App() {
             </>
           ) : toast ? (
             <>
-              {toast.amberDot && <span className="slip-toast-dot" />}
               <span>{toast.text}</span>
             </>
           ) : null}
@@ -1442,7 +1582,7 @@ export default function App() {
             className="slip-ctx-item"
             disabled={ctxIsLastOpen}
             title={ctxIsLastOpen ? '至少保留一张便签' : '归档此便签'}
-            onClick={() => void handleArchiveNote(ctxNote)}
+            onClick={() => void changeArchive(ctxNote, true)}
           >
             <span>归档便签</span>
           </button>
@@ -1465,7 +1605,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Upward [⌃] Folio Deck Overview Popover (Active Stack + Archived Notes) */}
+      {/* Upward Folio Deck Overview Popover (Active Stack + Archived Notes) */}
       {folioOpen && (
         <div className="slip-folio-pop" onClick={(e) => e.stopPropagation()}>
           <div className="slip-folio-head">
@@ -1524,13 +1664,9 @@ export default function App() {
                           type="button"
                           className="slip-folio-op"
                           title="归档"
-                          onClick={() => void handleArchiveNote(n)}
+                          onClick={() => void changeArchive(n, true)}
                         >
-                          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none">
-                            <rect x="2.2" y="3" width="11.6" height="2.6" rx="0.8" stroke="currentColor" strokeWidth="1.2" />
-                            <path d="M3.4 5.6V12.2C3.4 12.7 3.8 13.1 4.3 13.1H11.7C12.2 13.1 12.6 12.7 12.6 12.2V5.6" stroke="currentColor" strokeWidth="1.2" />
-                            <path d="M6.4 8.6H9.6" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-                          </svg>
+                          <ArchiveIcon />
                         </button>
                       )}
                       <button
@@ -1569,7 +1705,7 @@ export default function App() {
                         type="button"
                         className="slip-folio-op"
                         title="放回标签栏"
-                        onClick={() => void handleUnarchive(n)}
+                        onClick={() => void changeArchive(n, false)}
                       >
                         <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none">
                           <path d="M5.5 6.5L8 4L10.5 6.5M8 4V11.8M3.5 12.5H12.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
@@ -1589,7 +1725,7 @@ export default function App() {
                   </div>
                 ))}
                 {visibleArchived.length === 0 && (
-                  <div className="slip-folio-empty">还没有已归档的便签</div>
+                  <div className="slip-folio-empty">还没有已归档的便签<small>右键底部标签可归档暂时不用的纸</small></div>
                 )}
               </>
             )}
@@ -1707,27 +1843,18 @@ export default function App() {
             </svg>
           </button>
 
-          {showFolioTrigger && (
-            <button
-              type="button"
-              className={`slip-dock-btn slip-folio-trigger ${folioOpen ? 'is-accent' : ''}`}
-              title="纸叠与归档全览 (Ctrl+K)"
-              onClick={() => {
-                setCtxMenu(null);
-                setFolioOpen((v) => !v);
-              }}
-            >
-              <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
-                <path
-                  d="M4.2 9.8L8 6L11.8 9.8"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </button>
-          )}
+          <button type="button" aria-label="纸叠与归档" title="纸叠与归档 (Ctrl+K)"
+            aria-expanded={folioOpen}
+            className={'slip-dock-btn slip-folio-trigger' + (folioOpen ? ' is-accent' : '') +
+              (visibleArchived.length > 0 ? ' has-archive' : '')}
+            onClick={() => {
+              setCtxMenu(null);
+              setSettingsOpen(false);
+              setFolioTab(visibleNotes.length <= 3 && !overflowLeft && !overflowRight ? 'archived' : 'active');
+              setFolioOpen((v) => !v);
+            }}>
+            <ArchiveIcon />
+          </button>
         </div>
       </footer>
     </div>
