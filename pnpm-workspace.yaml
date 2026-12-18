@@ -1,0 +1,6 @@
+packages:
+  - desktop
+  - packages/*
+
+allowBuilds:
+  esbuild: true

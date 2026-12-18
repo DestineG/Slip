@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/slip-core",
+  "crates/slip-cli",
+]
+exclude = [
+  "desktop/src-tauri",
+]
