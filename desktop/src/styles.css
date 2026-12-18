@@ -7,7 +7,7 @@
   --border-hairline: rgba(44, 41, 37, 0.085);
   --crease: rgba(44, 41, 37, 0.065);
   --indent-rail: rgba(44, 41, 37, 0.13);
-  --indent-rail-focus: rgba(217, 119, 6, 0.42);
+  --indent-rail-focus: rgba(44, 41, 37, 0.24);
   --ink-primary: #2c2925;
   --ink-heading: #1c1917;
   --ink-secondary: #6e675f;
@@ -46,7 +46,7 @@
   --border-hairline: rgba(255, 255, 255, 0.085);
   --crease: rgba(255, 255, 255, 0.06);
   --indent-rail: rgba(255, 255, 255, 0.12);
-  --indent-rail-focus: rgba(245, 158, 11, 0.45);
+  --indent-rail-focus: rgba(255, 255, 255, 0.22);
   --ink-primary: #e6e4df;
   --ink-heading: #f5f3ef;
   --ink-secondary: #a4a19a;
@@ -291,7 +291,8 @@ body,
   transition: border-color 180ms ease, opacity 180ms ease;
 }
 
-.slip-block.is-indented.is-focused-indented {
+.slip-block.is-indented.is-focused-indented,
+.is-focused-indented > .slip-block.is-indented {
   border-left-color: var(--indent-rail-focus);
 }
 

@@ -12,6 +12,8 @@ import {
   SlipText,
   blockInputsToBlocks,
   blocksToTipTapDoc,
+  discardDraft,
+  ephemeralDraft,
   makeBlockId,
   tipTapDocToBlockInputs,
 } from './editor/SlipNodes';
@@ -131,6 +133,7 @@ export default function App() {
   const isComposingRef = useRef<boolean>(false);
   const pendingExternalSyncRef = useRef<boolean>(false);
   const dirtyRef = useRef<boolean>(false);
+  const editVersion = useRef(0);
   const saveTimerRef = useRef<number | null>(null);
   const shimmerTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -175,7 +178,7 @@ export default function App() {
       SlipHeading,
       SlipCheck,
       SlipDivider,
-      SlipBehavior,
+      SlipBehavior.configure({ isComposing: () => isComposingRef.current }),
       History.configure({ depth: 100 }),
       Placeholder.configure({
         placeholder: '写点什么，或输入 [] 建一条勾选…',
@@ -201,8 +204,9 @@ export default function App() {
       content: [{ type: 'slipText', attrs: { blockId: 'b_init000001', indent: 0 } }],
     },
     autofocus: 'end',
-    onUpdate: () => {
-      if (suppressUpdateRef.current) return;
+    onUpdate: ({ transaction }) => {
+      if (suppressUpdateRef.current || transaction.getMeta('slipEphemeralDraft')) return;
+      editVersion.current++;
       // Astra anti-clobber rule: invalidate external-update undo immediately upon any local edit!
       setRemoteUndo(null);
       if (undoTimerRef.current) {
@@ -282,7 +286,8 @@ export default function App() {
       if (!editor) return;
       suppressUpdateRef.current = true;
       const prevSel = editor.state.selection;
-      editor.commands.setContent(blocksToTipTapDoc(doc.blocks, highlightIds), false);
+      editor.chain().setMeta('addToHistory', false)
+        .setContent(blocksToTipTapDoc(doc.blocks, highlightIds), false).run();
       try {
         const maxPos = editor.state.doc.content.size;
         const clampedFrom = Math.min(prevSel.from, Math.max(1, maxPos - 1));
@@ -319,19 +324,20 @@ export default function App() {
 
   const loadNote = useCallback(
     async (noteId: string) => {
+      if (editor) discardDraft(editor.view);
       const request = ++navigation.current;
       if (!(await flushSaveRef.current()) || request !== navigation.current) return false;
       let doc: NoteReadView;
       try {
         doc = await slipApi.readNote(noteId);
         if (request !== navigation.current) return false;
-        if (dirtyRef.current || isComposingRef.current) {
+        if (dirtyRef.current || isComposingRef.current || editor?.view.composing) {
           reportFailure('正文有新编辑，请稍后再切换');
           return false;
         }
         await slipApi.setActiveNote(doc.id);
         if (request !== navigation.current) return false;
-        if (dirtyRef.current || isComposingRef.current) {
+        if (dirtyRef.current || isComposingRef.current || editor?.view.composing) {
           await slipApi.setActiveNote(activeNoteIdRef.current);
           reportFailure('正文有新编辑，请稍后再切换');
           return false;
@@ -363,13 +369,13 @@ export default function App() {
       });
       return true;
     },
-    [applyDocToEditor, reportFailure, updateDockMetrics],
+    [applyDocToEditor, editor, reportFailure, updateDockMetrics],
   );
 
   const handleExternalChange = useCallback(async (autoSave = true) => {
     if (autoSave && pendingSave.current) await pendingSave.current;
     if (!editor || !baseDocRef.current) return;
-    if (isComposingRef.current) {
+    if (isComposingRef.current || editor.view.composing) {
       pendingExternalSyncRef.current = true;
       return;
     }
@@ -382,6 +388,11 @@ export default function App() {
     if (remote.rev <= lastSavedRevRef.current) {
       return;
     }
+    if (isComposingRef.current || editor.view.composing) {
+      pendingExternalSyncRef.current = true;
+      return;
+    }
+    discardDraft(editor.view);
 
     const prevSnapshot: RemoteUndoSnapshot = {
       noteId: baseDocRef.current.id,
@@ -422,10 +433,14 @@ export default function App() {
     const baseBlocks = baseDocRef.current.blocks;
     const baseMap = new Map(baseBlocks.map((b) => [b.id, b]));
     const source = editor.state.doc;
-    const localInputs = tipTapDocToBlockInputs(source);
+    const localInputs = tipTapDocToBlockInputs(source, ephemeralDraft.getState(editor.state)?.blockId);
     const localBlocks = blockInputsToBlocks(localInputs, baseMap);
 
     const merge = await slipApi.mergeBlocks(baseBlocks, localBlocks, remote.blocks);
+    if (isComposingRef.current || editor.view.composing) {
+      pendingExternalSyncRef.current = true;
+      return;
+    }
     if (source !== editor.state.doc || noteId !== activeNoteIdRef.current ||
         remote.rev <= lastSavedRevRef.current || (autoSave && pendingSave.current)) return;
     baseDocRef.current = remote;
@@ -455,26 +470,36 @@ export default function App() {
       saveTimerRef.current = null;
     }
     const save = async () => {
-      if (isComposingRef.current) {
+      if (isComposingRef.current || editor?.view.composing) {
         reportFailure('请先完成当前输入');
         return false;
       }
       while (dirtyRef.current) {
         const base = baseDocRef.current;
-        if (!editor || !base || isComposingRef.current) {
+        if (!editor || !base || isComposingRef.current || editor.view.composing) {
           reportFailure('正文尚未保存，请稍后重试');
           return false;
         }
-        const source = editor.state.doc;
+        const version = editVersion.current;
+        const inputs = tipTapDocToBlockInputs(editor.state.doc, ephemeralDraft.getState(editor.state)?.blockId);
+        // A previously scheduled edit can reduce to the saved content after filtering drafts.
+        if (inputs.length === base.blocks.length && inputs.every((input, index) => {
+          const b = base.blocks[index];
+          return input.id === b.id && input.type === b.type && input.indent === b.indent &&
+            input.text === b.text && input.checked === b.checked;
+        })) {
+          dirtyRef.current = false;
+          break;
+        }
         try {
-          const saved = await slipApi.saveBlocks(base.id, base.rev, tipTapDocToBlockInputs(source));
+          const saved = await slipApi.saveBlocks(base.id, base.rev, inputs);
           if (base !== baseDocRef.current) {
             reportFailure('便签已更新，请重试保存');
             return false;
           }
           baseDocRef.current = saved;
           lastSavedRevRef.current = saved.rev;
-          dirtyRef.current = editor.state.doc !== source;
+          dirtyRef.current = editVersion.current !== version;
           setActiveDoc(saved);
           void refreshNoteLists(false).catch(() => showToast('便签列表刷新失败'));
         } catch (err) {
@@ -661,7 +686,9 @@ export default function App() {
   useEffect(() => {
     if (!editor) return;
     const dom = editor.view.dom;
+    let syncAfterComposition: number | undefined;
     const onStart = () => {
+      window.clearTimeout(syncAfterComposition);
       isComposingRef.current = true;
       setIsComposingState(true);
     };
@@ -669,8 +696,13 @@ export default function App() {
       isComposingRef.current = false;
       setIsComposingState(false);
       if (pendingExternalSyncRef.current) {
-        pendingExternalSyncRef.current = false;
-        void handleExternalChange().catch(() => showToast('读取外部更新失败'));
+        // Let ProseMirror ingest the final DOM mutation before reading or replacing the document.
+        window.clearTimeout(syncAfterComposition);
+        syncAfterComposition = window.setTimeout(() => {
+          if (editor.isDestroyed || isComposingRef.current || editor.view.composing) return;
+          pendingExternalSyncRef.current = false;
+          void handleExternalChange().catch(() => showToast('读取外部更新失败'));
+        }, 0);
       } else if (dirtyRef.current) {
         if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = window.setTimeout(() => {
@@ -681,6 +713,7 @@ export default function App() {
     dom.addEventListener('compositionstart', onStart);
     dom.addEventListener('compositionend', onEnd);
     return () => {
+      window.clearTimeout(syncAfterComposition);
       dom.removeEventListener('compositionstart', onStart);
       dom.removeEventListener('compositionend', onEnd);
     };
@@ -1062,7 +1095,7 @@ export default function App() {
   const resolveConflict = async (conflict: MergeConflict, choice: 'local' | 'remote') => {
     if (!editor || !baseDocRef.current) return;
     if (choice === 'remote') {
-      const inputs = tipTapDocToBlockInputs(editor.state.doc);
+      const inputs = tipTapDocToBlockInputs(editor.state.doc, ephemeralDraft.getState(editor.state)?.blockId);
       let nextInputs = inputs;
       if (conflict.remote) {
         const exists = inputs.some((b) => b.id === conflict.blockId);
@@ -1119,12 +1152,14 @@ export default function App() {
       void handleTogglePin();
     }).then((u) => unlisteners.push(u));
     void slipApi.onFlushBeforeQuit(() => {
+      if (editor) discardDraft(editor.view);
+      void flushSaveRef.current();
       void commitPendingAction();
     }).then((u) => unlisteners.push(u));
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [commitPendingAction, handleCreateNote, handleExternalChange, handleTogglePin, showToast]);
+  }, [commitPendingAction, editor, handleCreateNote, handleExternalChange, handleTogglePin, showToast]);
 
   // Global keyboard shortcuts inside Slip window
   useEffect(() => {
@@ -1379,7 +1414,10 @@ export default function App() {
             type="button"
             className="slip-crown-btn is-hide-btn"
             title="隐藏到托盘 (Ctrl+Alt+N 唤起)"
-            onClick={() => void slipApi.hideWindow()}
+            onClick={() => {
+              if (editor) discardDraft(editor.view);
+              void slipApi.hideWindow();
+            }}
           >
             <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none">
               <path d="M3.5 8.5H12.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
@@ -1425,7 +1463,9 @@ export default function App() {
       <main
         className="slip-paper"
         onClick={(e) => {
-          if (e.target === e.currentTarget && editor) {
+          if (editor && (e.target === e.currentTarget || e.target === editor.view.dom ||
+              (e.target as Element).classList.contains('slip-editor-host'))) {
+            discardDraft(editor.view);
             editor.commands.focus('end');
           }
         }}

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getSchema } from '@tiptap/core';
 import { EditorState, TextSelection } from '@tiptap/pm/state';
+import { history, undoDepth } from '@tiptap/pm/history';
 import {
   SlipBehavior,
   SlipCheck,
@@ -10,12 +11,64 @@ import {
   SlipInlineText,
   SlipText,
   applySlipTab,
+  ephemeralDraft,
+  startEmptyCheck,
   blocksToTipTapDoc,
   tipTapDocToBlockInputs,
 } from './SlipNodes';
 import type { Block } from '../types';
 
 const extensions = [SlipDoc, SlipInlineText, SlipText, SlipHeading, SlipCheck, SlipDivider, SlipBehavior];
+
+function withTabDraft() {
+  const schema = getSchema(extensions);
+  const doc = schema.nodeFromJSON({
+    type: 'doc',
+    content: [
+      { type: 'slipCheck', attrs: { blockId: 'task' }, content: [{ type: 'text', text: 'A' }] },
+      { type: 'slipText', attrs: { blockId: 'next' }, content: [{ type: 'text', text: 'B' }] },
+    ],
+  });
+  const plugins = SlipBehavior.config.addProseMirrorPlugins!.call({
+    name: 'slipBehavior', options: {}, storage: {}, editor: {} as never, type: null, parent: undefined,
+  });
+  const initial = EditorState.create({
+    schema, doc, plugins: [...plugins, history()], selection: TextSelection.create(doc, 2),
+  });
+  const entered = initial.apply(startEmptyCheck(initial, 'note'));
+  expect(undoDepth(entered)).toBe(0);
+  expect(tipTapDocToBlockInputs(entered.doc, 'note')).toHaveLength(2);
+  return entered.apply(applySlipTab(entered, 1)!);
+}
+
+it('keeps a Tab draft out of storage and undo, mapping the destination on exit', () => {
+  const state = withTabDraft();
+  const draft = ephemeralDraft.getState(state);
+  expect(draft).toEqual({ blockId: 'note', source: 'tab' });
+  expect(state.toJSON()).not.toHaveProperty('ephemeralDraft');
+  expect(tipTapDocToBlockInputs(state.doc, draft?.blockId).map(b => b.id)).toEqual(['task', 'next']);
+  const result = state.applyTransaction(state.tr.setSelection(TextSelection.create(state.doc, 7)));
+  expect(result.transactions[1].getMeta('slipEphemeralDraft')).toBe(true);
+  expect(result.transactions[1].getMeta('addToHistory')).toBe(false);
+  expect(result.state.selection.$head.parent.attrs.blockId).toBe('next');
+  expect(result.state.selection.$head.parentOffset).toBe(1);
+  expect(ephemeralDraft.getState(result.state)).toBeNull();
+  expect(result.state.doc.childCount).toBe(2);
+  expect(undoDepth(result.state)).toBe(0);
+});
+
+it('permanently promotes drafts on typing, changing type or outdenting', () => {
+  const state = withTabDraft();
+  const typed = state.apply(state.tr.insertText('字'));
+  expect(tipTapDocToBlockInputs(typed.doc, 'note')[1].text).toBe('字');
+  const cleared = typed.apply(typed.tr.delete(4, 5));
+  const check = state.apply(state.tr.setNodeMarkup(3, state.schema.nodes.slipCheck, state.doc.child(1).attrs));
+  const plain = state.apply(applySlipTab(state, 0)!);
+  for (const next of [typed, cleared, check, plain]) {
+    expect(ephemeralDraft.getState(next)).toBeNull();
+    expect(next.apply(next.tr.setSelection(TextSelection.create(next.doc, 1))).doc.childCount).toBe(3);
+  }
+});
 
 describe('SlipNodes flat 4-block lossless roundtrip & comment indent flow', () => {
   it('preserves blockId, type, indent, checked, and text across all 4 block types', () => {
@@ -69,7 +122,7 @@ describe('SlipNodes flat 4-block lossless roundtrip & comment indent flow', () =
     expect(out[1].id).toMatch(/^b_[0-9a-f]{10}$/);
   });
 
-  it('converts empty top-level slipCheck to indented slipText note on Tab, and blocks orphan indents', () => {
+  it('indents saved empty checks without converting them into drafts and blocks orphan indents', () => {
     const schema = getSchema(extensions);
     const doc = schema.nodeFromJSON({
       type: 'doc',
@@ -85,14 +138,14 @@ describe('SlipNodes flat 4-block lossless roundtrip & comment indent flow', () =
     let state = EditorState.create({ schema, doc, selection: TextSelection.create(doc, 2) });
     expect(applySlipTab(state, 1)).toBeNull();
 
-    // Block 1 (empty top-level check after Task): Tab converts to indented slipText note!
+    // A loaded blank check has no local Enter metadata.
     const posBlock1 = doc.child(0).nodeSize + 1;
     state = EditorState.create({ schema, doc, selection: TextSelection.create(doc, posBlock1) });
     const tr = applySlipTab(state, 1);
     expect(tr).not.toBeNull();
     const afterState = state.apply(tr!);
     const out = tipTapDocToBlockInputs(afterState.doc);
-    expect(out[1]).toEqual({ id: 'b_2', type: 'text', indent: 1, text: '', checked: false });
+    expect(out[1]).toEqual({ id: 'b_2', type: 'check', indent: 1, text: '', checked: false });
 
     // Block 3 (immediately after divider): orphan indent blocked
     const posBlock3 = doc.child(0).nodeSize + doc.child(1).nodeSize + doc.child(2).nodeSize + 1;

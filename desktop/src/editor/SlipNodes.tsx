@@ -1,6 +1,9 @@
 import React from 'react';
 import { Extension, InputRule, Node, mergeAttributes } from '@tiptap/core';
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
+import type { EditorView } from '@tiptap/pm/view';
+import { closeHistory, isHistoryTransaction } from '@tiptap/pm/history';
+import { Step, StepResult } from '@tiptap/pm/transform';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import {
@@ -42,8 +45,9 @@ export const SlipInlineText = Node.create({
 export function appendOrFocusIndentedNote(
   editor: NodeViewProps['editor'],
   checkBlockPos: number,
-): void {
+): boolean {
   const { state, view } = editor;
+  if (view.composing || composingGuard.get(view)?.()) return false;
   const doc = state.doc;
   let idx = -1;
   let curOffset = 0;
@@ -55,7 +59,10 @@ export function appendOrFocusIndentedNote(
     }
     curOffset += child.nodeSize;
   }
-  if (idx < 0) return;
+  if (idx < 0) return false;
+  const parent = doc.child(idx);
+  if (parent.type.name !== 'slipCheck' || parent.attrs.indent !== 0 ||
+      isPendingTask(state, parent)) return false;
 
   // Walk past all consecutive indented blocks under this top-level check
   let scanIdx = idx + 1;
@@ -85,7 +92,7 @@ export function appendOrFocusIndentedNote(
     const tr = state.tr.setSelection(TextSelection.create(doc, lastIndentedPos + 1));
     view.dispatch(tr.scrollIntoView());
     view.focus();
-    return;
+    return true;
   }
 
   const newNote = state.schema.nodes.slipText.create({
@@ -93,10 +100,14 @@ export function appendOrFocusIndentedNote(
     indent: 1,
     highlight: false,
   });
-  let tr = state.tr.insert(insertPos, newNote);
-  tr = tr.setSelection(TextSelection.create(tr.doc, insertPos + 1));
+  const tr = removeDraft(state) ?? state.tr;
+  const pos = tr.mapping.map(insertPos);
+  tr.insert(pos, newNote);
+  tr.setSelection(TextSelection.create(tr.doc, pos + 1));
+  markDraft(tr, { blockId: newNote.attrs.blockId, source: 'button' });
   view.dispatch(tr.scrollIntoView());
   view.focus();
+  return true;
 }
 
 const CheckBlockView: React.FC<NodeViewProps> = ({ node, updateAttributes, editor, getPos }) => {
@@ -156,7 +167,7 @@ const CheckBlockView: React.FC<NodeViewProps> = ({ node, updateAttributes, edito
         )}
       </button>
       <NodeViewContent as="div" className="slip-check-content" />
-      {indent === 0 && (
+      {indent === 0 && !isPendingTask(editor.state, node) && (
         <span contentEditable={false} className="slip-add-note-wrap">
           <button
             type="button"
@@ -400,15 +411,105 @@ export const SlipDivider = Node.create({
 });
 
 const uniqueBlockIdKey = new PluginKey('slipUniqueBlockId');
-const slipVisualDecoKey = new PluginKey('slipVisualDeco');
+const slipVisualDecoKey = new PluginKey<boolean>('slipVisualDeco');
+type Draft = { blockId: string; source: 'button' | 'enter' | 'tab' };
+export const ephemeralDraft = new PluginKey<Draft | null>('ephemeralDraft');
+const composingGuard = new WeakMap<EditorView, () => boolean>();
+
+function isPendingTask(state: EditorState, node: PMNode) {
+  const draft = ephemeralDraft.getState(state);
+  return draft?.source === 'enter' && draft.blockId === node.attrs.blockId;
+}
+
+// A history-only marker shares the first edit's event. Its inverse identifies
+// exactly that undo, unlike matching all empty rows or tracking history depth.
+class DraftPromotion extends Step {
+  constructor(readonly draft: Draft, readonly reverting = false) { super(); }
+  apply(doc: PMNode) { return StepResult.ok(doc); }
+  invert(): DraftPromotion { return new DraftPromotion(this.draft, !this.reverting); }
+  map() { return this; }
+  toJSON() { return { stepType: 'slipDraftPromotion', draft: this.draft, reverting: this.reverting }; }
+  static fromJSON(_schema: unknown, json: { draft: Draft; reverting: boolean }) {
+    return new DraftPromotion(json.draft, json.reverting);
+  }
+}
+Step.jsonID('slipDraftPromotion', DraftPromotion);
+
+function markDraft(tr: Transaction, draft: Draft | null) {
+  // Typing into the new row starts its own undo group without recording the empty split.
+  if (draft) closeHistory(tr);
+  return tr.setMeta(ephemeralDraft, draft)
+    .setMeta('slipEphemeralDraft', true).setMeta('addToHistory', false);
+}
+
+function isEmptyNote(node: PMNode) {
+  return node.type.name === 'slipText' && node.attrs.indent === 1 && !node.textContent.length;
+}
+
+function isEmptyCheck(node: PMNode) {
+  return node.type.name === 'slipCheck' && node.attrs.indent === 0 &&
+    !node.attrs.checked && !node.textContent.length;
+}
+
+// Only an end-of-task split creates an uncommitted check. Loaded rows never
+// acquire this metadata, even when they are empty and unchecked.
+export function startEmptyCheck(state: EditorState, blockId: string) {
+  const tr = state.tr.split(state.selection.from, 1, [{
+    type: state.schema.nodes.slipCheck,
+    attrs: { blockId, indent: 0, checked: false, highlight: false },
+  }]);
+  return markDraft(tr, { blockId, source: 'enter' });
+}
+
+function draftOffset(doc: PMNode, draft: Draft) {
+  let pos = -1;
+  doc.forEach((node, offset) => {
+    if (node.attrs.blockId === draft.blockId &&
+        (draft.source === 'enter' ? isEmptyCheck(node) : isEmptyNote(node))) pos = offset;
+  });
+  return pos;
+}
+
+function removeDraft(state: EditorState, target?: 'parent' | 'previous') {
+  const draft = ephemeralDraft.getState(state);
+  if (!draft) return null;
+  const pos = draftOffset(state.doc, draft);
+  if (pos < 0) return null;
+  const tr = markDraft(state.tr.delete(pos, pos + state.doc.nodeAt(pos)!.nodeSize), null);
+  if (target && pos > 0) {
+    let end = pos;
+    if (target === 'parent') {
+      while (end > 0) {
+        const prev = state.doc.resolve(end).nodeBefore;
+        if (!prev || !prev.attrs.indent) break;
+        end -= prev.nodeSize;
+      }
+    }
+    tr.setSelection(TextSelection.near(tr.doc.resolve(end), -1));
+  }
+  return tr;
+}
+
+export function discardDraft(view: EditorView, target?: 'parent' | 'previous') {
+  if (view.composing || composingGuard.get(view)?.()) return false;
+  const tr = removeDraft(view.state, target);
+  if (!tr) return false;
+  view.dispatch(tr);
+  return true;
+}
+
+function leftDraft(state: EditorState) {
+  const draft = ephemeralDraft.getState(state);
+  return draft && state.selection.$head.parent.attrs.blockId !== draft.blockId;
+}
 
 /**
  * Pure helper for Tab indentation so keyboard logic is unit-testable without DOM.
  */
 export function applySlipTab(
-  state: import('@tiptap/pm/state').EditorState,
+  state: EditorState,
   delta: 0 | 1,
-): import('@tiptap/pm/state').Transaction | null {
+): Transaction | null {
   const { $from } = state.selection;
   if ($from.depth < 1) return null;
   const parent = $from.parent;
@@ -424,18 +525,14 @@ export function applySlipTab(
     const prevNode = state.doc.child(index - 1);
     if (prevNode.type.name === 'slipDivider') return null;
 
-    // Key Spec D behavior: pressing Tab on an EMPTY top-level slipCheck converts it into
-    // an indented slipText note (so Enter -> Tab smoothly starts a task comment!)
-    if (
-      parent.type.name === 'slipCheck' &&
-      Number(parent.attrs.indent) === 0 &&
-      parent.textContent.length === 0
-    ) {
-      return state.tr.setNodeMarkup(pos, state.schema.nodes.slipText, {
-        blockId: parent.attrs.blockId ?? makeBlockId(),
+    const draft = ephemeralDraft.getState(state);
+    if (draft?.source === 'enter' && draft.blockId === parent.attrs.blockId && isEmptyCheck(parent)) {
+      const blockId = draft.blockId;
+      return markDraft(state.tr.setNodeMarkup(pos, state.schema.nodes.slipText, {
+        blockId,
         indent: 1,
         highlight: false,
-      });
+      }), { blockId, source: 'tab' });
     }
   }
 
@@ -446,11 +543,99 @@ export function applySlipTab(
   });
 }
 
-export const SlipBehavior = Extension.create({
+export const SlipBehavior = Extension.create<{ isComposing: () => boolean }>({
   name: 'slipBehavior',
+  addOptions: () => ({ isComposing: () => false }),
 
   addProseMirrorPlugins() {
+    const hasFocus = () => this.editor.view?.hasFocus() ?? false;
+    let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelCleanup = () => {
+      clearTimeout(cleanupTimer);
+      cleanupTimer = undefined;
+    };
+    const composing = () => cleanupTimer !== undefined || this.editor.view?.composing || this.options.isComposing?.();
+    const syncFocus = (view: EditorView, focused: boolean) => {
+      const tr = (!focused && !composing() && removeDraft(view.state)) || view.state.tr;
+      view.dispatch(tr.setMeta(slipVisualDecoKey, focused));
+    };
     return [
+      new Plugin<Draft | null>({
+        key: ephemeralDraft,
+        state: {
+          init: () => null,
+          apply(tr, previous) {
+            // setContent(..., false) replaces the document on navigation and external refresh.
+            // An incoming block with the same id is no longer owned by this local draft.
+            if (tr.docChanged && tr.getMeta('preventUpdate')) return null;
+            const draft = tr.getMeta('slipEphemeralDraft') ? tr.getMeta(ephemeralDraft) : previous;
+            if (!draft || !tr.docChanged) return draft;
+            return draftOffset(tr.doc, draft) >= 0 ? draft : null;
+          },
+        },
+        view(view) {
+          composingGuard.set(view, composing);
+          return {
+            update(current, previous) {
+              if (ephemeralDraft.getState(current.state) !== ephemeralDraft.getState(previous)) cancelCleanup();
+            },
+            destroy() {
+              cancelCleanup();
+              composingGuard.delete(view);
+            },
+          };
+        },
+        appendTransaction(transactions, old, state) {
+          for (const tr of transactions) {
+            if (!isHistoryTransaction(tr)) continue;
+            for (const step of tr.steps) {
+              if (!(step instanceof DraftPromotion) || !step.reverting) continue;
+              const pos = draftOffset(state.doc, step.draft);
+              // ProseMirror includes steps appended to undo in the matching redo.
+              if (pos >= 0) return state.tr.delete(pos, pos + state.doc.nodeAt(pos)!.nodeSize);
+            }
+          }
+          const previous = ephemeralDraft.getState(old);
+          if (previous && !ephemeralDraft.getState(state) &&
+              transactions.some(tr => tr.docChanged && !tr.getMeta('preventUpdate') &&
+                tr.getMeta('addToHistory') !== false && !isHistoryTransaction(tr))) {
+            return state.tr.step(new DraftPromotion(previous));
+          }
+          return leftDraft(state) && !composing() ? removeDraft(state) : null;
+        },
+        props: {
+          handleDOMEvents: {
+            keydown(view, event) {
+              if (event.key !== 'Escape' || event.isComposing || composing() ||
+                  view.dom.closest('.slip-shell')?.querySelector('.slip-settings-pop, .slip-ctx-menu, .slip-folio-pop')) return false;
+              if (!discardDraft(view, 'parent')) return false;
+              event.preventDefault();
+              event.stopPropagation();
+              return true;
+            },
+            compositionstart() {
+              cancelCleanup();
+              return false;
+            },
+            compositionend(view) {
+              cancelCleanup();
+              const draft = ephemeralDraft.getState(view.state);
+              if (!draft) return false;
+              // ProseMirror flushes pending DOM mutations in a microtask after this handler.
+              cleanupTimer = setTimeout(() => {
+                cleanupTimer = undefined;
+                if (view.isDestroyed || composing()) return;
+                const state = view.state;
+                if (ephemeralDraft.getState(state)?.blockId !== draft.blockId) return;
+                if (!view.hasFocus() || !slipVisualDecoKey.getState(state) || leftDraft(state)) {
+                  discardDraft(view);
+                }
+              }, 0);
+              return false;
+            },
+          },
+        },
+      }),
       new Plugin({
         key: uniqueBlockIdKey,
         appendTransaction(_transactions, _oldState, newState) {
@@ -477,15 +662,50 @@ export const SlipBehavior = Extension.create({
       }),
       new Plugin({
         key: slipVisualDecoKey,
+        view(view) {
+          // A hidden webview may retain the active DOM element.
+          const win = view.dom.ownerDocument.defaultView;
+          const blur = () => syncFocus(view, false);
+          const focus = () => syncFocus(view, view.hasFocus());
+          win?.addEventListener('blur', blur);
+          win?.addEventListener('focus', focus);
+          return {
+            destroy() {
+              win?.removeEventListener('blur', blur);
+              win?.removeEventListener('focus', focus);
+            },
+          };
+        },
+        state: {
+          init: () => false,
+          apply: (tr, focused) => tr.getMeta(slipVisualDecoKey) ?? focused,
+        },
         props: {
+          handleDOMEvents: {
+            focus(view) {
+              syncFocus(view, view.hasFocus());
+              return false;
+            },
+            blur(view) {
+              syncFocus(view, false);
+              return false;
+            },
+          },
           decorations(state) {
             const decos: Decoration[] = [];
-            const selFrom = state.selection.from;
+            const focused = slipVisualDecoKey.getState(state) && hasFocus();
+            const index = state.selection.$head.index(0);
+            let start = index;
+            let end = index;
+            if (focused && state.doc.maybeChild(index)?.attrs.indent === 1) {
+              while (start > 0 && state.doc.child(start - 1).attrs.indent === 1) start--;
+              while (end < state.doc.childCount && state.doc.child(end).attrs.indent === 1) end++;
+            }
             const selEmpty = state.selection.empty;
             let parentChecked = false;
             let prevWasIndented = false;
 
-            state.doc.forEach((node, offset) => {
+            state.doc.forEach((node, offset, i) => {
               const isIndented =
                 (node.type.name === 'slipText' || node.type.name === 'slipCheck') &&
                 Number(node.attrs.indent) === 1;
@@ -502,11 +722,10 @@ export const SlipBehavior = Extension.create({
                 if (parentChecked) {
                   classes.push('is-parent-checked');
                 }
-                const inside = selFrom > offset && selFrom < offset + node.nodeSize;
-                if (inside) {
+                if (i >= start && i < end) {
                   classes.push('is-focused-indented');
                   if (
-                    selEmpty &&
+                    i === index && selEmpty &&
                     node.type.name === 'slipText' &&
                     node.textContent.length === 0
                   ) {
@@ -530,6 +749,7 @@ export const SlipBehavior = Extension.create({
   addKeyboardShortcuts() {
     const runTab = (delta: 0 | 1) => {
       const { state, view } = this.editor;
+      if (view.composing || this.options.isComposing()) return false;
       const tr = applySlipTab(state, delta);
       if (tr) view.dispatch(tr);
       return true; // always swallow Tab inside paper so focus never jumps out
@@ -596,6 +816,9 @@ export const SlipBehavior = Extension.create({
 
       Enter: () => {
         const { state, view } = this.editor;
+        if (view.composing || this.options.isComposing()) return false;
+        if (ephemeralDraft.getState(state)?.source === 'button' && state.selection.empty)
+          return discardDraft(view, 'previous');
         const { selection } = state;
         const { $from } = selection;
         if ($from.depth < 1) return false;
@@ -603,6 +826,12 @@ export const SlipBehavior = Extension.create({
         const parent = $from.parent;
         const pos = $from.before(1);
         const isEmpty = parent.textContent.length === 0;
+
+        if (parent.type.name === 'slipCheck' && !isEmpty && parent.attrs.indent === 0 &&
+            selection.empty && $from.parentOffset === parent.content.size) {
+          view.dispatch(startEmptyCheck(state, makeBlockId()).scrollIntoView());
+          return true;
+        }
 
         if (parent.type.name === 'slipCheck' && isEmpty && selection.empty) {
           if (Number(parent.attrs.indent) === 1) {
@@ -659,6 +888,9 @@ export const SlipBehavior = Extension.create({
 
       Backspace: () => {
         const { state, view } = this.editor;
+        if (view.composing || this.options.isComposing()) return false;
+        if (ephemeralDraft.getState(state)?.source === 'button' && state.selection.empty)
+          return discardDraft(view, 'previous');
         const { selection } = state;
         if (!selection.empty) return false;
         const { $from } = selection;
@@ -773,10 +1005,11 @@ export function blocksToTipTapDoc(
   };
 }
 
-export function tipTapDocToBlockInputs(doc: PMNode): BlockInput[] {
+export function tipTapDocToBlockInputs(doc: PMNode, ephemeralDraftId?: string): BlockInput[] {
   const out: BlockInput[] = [];
   doc.forEach((node) => {
     const id = (node.attrs.blockId as string | null) ?? makeBlockId();
+    if (id === ephemeralDraftId && (isEmptyNote(node) || isEmptyCheck(node))) return;
     if (node.type.name === 'slipHeading') {
       out.push({ id, type: 'heading', indent: 0, text: node.textContent, checked: false });
     } else if (node.type.name === 'slipCheck') {
